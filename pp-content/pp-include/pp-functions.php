@@ -851,10 +851,10 @@ function senderWhitelist(?string $sender = null, ?string $providerKey = null, st
             'senders' => ['bkash'],
         ],
         'nagad' => [
-            'name' => 'Nagad',
+            'name' => 'NAGAD',
             'currency' => 'BDT',
             'balance_verify' => 'true',
-            'senders' => ['nagad'],
+            'senders' => ['nagad', 'NAGAD'],
         ],
         'rocket' => [
             'name' => 'Rocket',
