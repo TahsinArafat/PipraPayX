@@ -1619,30 +1619,61 @@
                         break;
 
                     case $path_cron:
-                        if($param1 == ""){
-                            if(file_exists(__DIR__ . '/pp-404.php')){
-                                http_response_code(404);
-                                require __DIR__ . '/pp-404.php';
-                            }else{
-                                http_response_code(403);
-                                exit('Direct access not allowed');
-                            }
-                        }else{
-                            if(escape_string($param1) == get_env('cron-job')){
-                                $lockFile = __DIR__ . '/pp-media/storage/cron.lock';
-                                $maxLockTime = 60 * 10;
+                        // Accept the secret from either the hardened Bearer header or
+                        // the legacy /cron/<token> URL. The admin panel still hands
+                        // out the URL form, so dropping it would break every
+                        // existing scheduler on upgrade.
+                        $cron_authorization = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
 
-                                header('Content-Type: application/json');
-
-                                echo json_encode(['status' => 'true', "message" => "Cron run executed."]);
-
-                                if (file_exists($lockFile) && (time() - filemtime($lockFile)) < $maxLockTime) {
-                                    exit; 
+                        if ($cron_authorization === '' && function_exists('getallheaders')) {
+                            foreach (getallheaders() as $cron_header_name => $cron_header_value) {
+                                if (strcasecmp($cron_header_name, 'Authorization') === 0) {
+                                    $cron_authorization = $cron_header_value;
+                                    break;
                                 }
+                            }
+                        }
 
-                                file_put_contents($lockFile, time());
+                        $cron_key = (string) get_env('cron-job');
+                        $cron_presented = '';
 
-                                set_env('last-cron-invocation', getCurrentDatetime('Y-m-d H:i:s'));
+                        if (preg_match('/^Bearer ([a-f0-9]{16,64})$/Di', $cron_authorization, $cron_auth_match)) {
+                            $cron_presented = $cron_auth_match[1];
+                        } elseif (($param1 ?? '') !== '') {
+                            $cron_presented = (string) $param1;
+                        }
+
+                        if ($cron_presented === ''
+                            || !preg_match('/^[a-f0-9]{16,64}$/Di', $cron_key)
+                            || !preg_match('/^[a-f0-9]{16,64}$/Di', $cron_presented)
+                            || !hash_equals($cron_key, $cron_presented)) {
+                            http_response_code(404);
+                            exit;
+                        }
+
+                        header('Content-Type: application/json');
+                        header('Cache-Control: no-store');
+
+                        // flock gives real mutual exclusion. The previous mtime check
+                        // let a second run start whenever the first was still going.
+                        $cron_lock = @fopen(sys_get_temp_dir() . '/piprapay-cron-' . hash('sha256', __DIR__) . '.lock', 'c');
+
+                        if (!$cron_lock) {
+                            http_response_code(503);
+                            echo json_encode(['status' => 'false', 'message' => 'Scheduler lock is unavailable.']);
+                            exit;
+                        }
+
+                        if (!flock($cron_lock, LOCK_EX | LOCK_NB)) {
+                            fclose($cron_lock);
+                            http_response_code(409);
+                            echo json_encode(['status' => 'false', 'message' => 'A scheduler run is already in progress.']);
+                            exit;
+                        }
+
+                        echo json_encode(['status' => 'true', "message" => "Cron run executed."]);
+
+                        set_env('last-cron-invocation', getCurrentDatetime('Y-m-d H:i:s'));
 
                                 //auto system update
                                 //auto system update
@@ -1821,17 +1852,11 @@
                                 }
                                 //webhook pending
                                 //webhook pending
-                                unlink($lockFile);
-                            }else{
-                                if(file_exists(__DIR__ . '/pp-404.php')){
-                                    http_response_code(404);
-                                    require __DIR__ . '/pp-404.php';
-                                }else{
-                                    http_response_code(403);
-                                    exit('Direct access not allowed');
-                                }
-                            }
-                        }
+
+                        // Released implicitly when the request ends, but done
+                        // explicitly so the next scheduler tick is not made to wait.
+                        flock($cron_lock, LOCK_UN);
+                        fclose($cron_lock);
                         break;
 
                     case 'homepageRedirect':
