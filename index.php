@@ -34,6 +34,10 @@
         }
     }
 
+    if (!class_exists('PipraPayLogger') && file_exists(__DIR__ . '/pp-content/pp-include/pp-error-logger.php')) {
+        require_once __DIR__ . '/pp-content/pp-include/pp-error-logger.php';
+    }
+
     if(file_exists(__DIR__ . '/pp-content/pp-include/pp-adapter.php')){
         if (!isset($pp_adapter_loaded)) {
             require __DIR__ . '/pp-content/pp-include/pp-adapter.php';
