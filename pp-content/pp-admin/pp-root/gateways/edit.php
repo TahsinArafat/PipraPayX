@@ -459,6 +459,26 @@
                                                         </div>";
                                                 }
                                                 break;
+
+                                            case 'bank_verification_radio':
+                                                $bankVerifyOptions = [
+                                                    ['auto', 'Auto Verify (SMS Match)', 'Matches incoming bank credit SMS (amount + masked account) automatically.'],
+                                                    ['manual', 'Manual Review', 'Holds bank transfer payments as Pending until approved manually by admin.'],
+                                                ];
+                                                $bankVerifyCurrent = ($value === 'manual') ? 'manual' : 'auto';
+                                                $bankVerifyName = htmlspecialchars($field['name'], ENT_QUOTES, 'UTF-8');
+                                                foreach($bankVerifyOptions as $bankVerifyOption){
+                                                    list($bankVerifyValue, $bankVerifyLabel, $bankVerifyDesc) = $bankVerifyOption;
+                                                    $checked = $bankVerifyCurrent === $bankVerifyValue ? 'checked' : '';
+                                                    echo "<div class='form-check'>
+                                                            <input class='form-check-input' type='radio' name='{$bankVerifyName}' value='{$bankVerifyValue}' $checked ".(!empty($field['required']) ? 'required' : '').">
+                                                            <label class='form-check-label'>
+                                                                <span class='d-block fw-medium'>{$bankVerifyLabel}</span>
+                                                                <small class='text-body-secondary'>{$bankVerifyDesc}</small>
+                                                            </label>
+                                                        </div>";
+                                                }
+                                                break;
                                         }
                                         ?>
                                     </div>
