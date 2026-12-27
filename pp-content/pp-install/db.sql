@@ -141,6 +141,8 @@ CREATE TABLE `pp_brands` (
   `currency_code` varchar(150) NOT NULL DEFAULT 'BDT',
   `autoExchange` enum('disabled','enabled') NOT NULL DEFAULT 'disabled',
   `payment_tolerance` varchar(150) NOT NULL DEFAULT '0',
+  `redirect_url` varchar(255) NULL,
+  `email_receipt` enum('yes','no') NOT NULL DEFAULT 'no',
   `created_date` varchar(20) NOT NULL DEFAULT '--',
   `updated_date` varchar(20) NOT NULL DEFAULT '--'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -215,6 +217,7 @@ CREATE TABLE `pp_device` (
   `android_level` text NULL,
   `app_version` text NULL,
   `status` enum('processing','used') NOT NULL DEFAULT 'processing',
+  `brand_id` varchar(20) NOT NULL DEFAULT '--',
   `created_date` varchar(20) NOT NULL,
   `updated_date` varchar(20) NOT NULL,
   `last_sync` varchar(20) NOT NULL DEFAULT '--'
@@ -369,6 +372,7 @@ CREATE TABLE `pp_payment_link` (
   `currency` text NOT NULL,
   `expired_date` text NOT NULL,
   `status` enum('active','inactive') NOT NULL DEFAULT 'active',
+  `return_url` varchar(255) NULL,
   `created_date` varchar(20) NOT NULL,
   `updated_date` varchar(20) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -430,6 +434,7 @@ CREATE TABLE `pp_sms_data` (
   `entry_type` enum('manual','automatic') NOT NULL DEFAULT 'automatic',
   `edit_status` enum('done','pending') NOT NULL DEFAULT 'pending',
   `status` enum('approved','awaiting-review','used','error') NOT NULL DEFAULT 'approved',
+  `brand_id` varchar(20) NOT NULL DEFAULT '--',
   `created_date` varchar(20) NOT NULL,
   `updated_date` varchar(20) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -475,7 +480,7 @@ CREATE TABLE `pp_transaction` (
 
 CREATE TABLE `pp_webhook_log` (
   `id` int(11) NOT NULL,
-  `ref` varchar(15) NOT NULL,
+  `ref` varchar(64) NOT NULL,
   `brand_id` varchar(15) NOT NULL,
   `payload` text NOT NULL,
   `url` text NOT NULL,
@@ -486,6 +491,84 @@ CREATE TABLE `pp_webhook_log` (
   `created_date` varchar(20) NOT NULL,
   `updated_date` varchar(20) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_admin_audit`
+--
+
+CREATE TABLE `pp_admin_audit` (
+  `id` bigint(20) unsigned NOT NULL,
+  `actor_id` varchar(40) NOT NULL,
+  `actor_name` varchar(120) NOT NULL,
+  `actor_role` varchar(25) NOT NULL,
+  `brand_id` varchar(40) NOT NULL DEFAULT '',
+  `brand_name` varchar(120) NOT NULL DEFAULT '',
+  `category` varchar(30) NOT NULL,
+  `action_name` varchar(64) NOT NULL,
+  `outcome` varchar(12) NOT NULL,
+  `target` varchar(255) NOT NULL DEFAULT '',
+  `created_at` datetime NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_migrations`
+--
+
+CREATE TABLE `pp_migrations` (
+  `id` int(11) NOT NULL,
+  `migration` varchar(255) NOT NULL,
+  `executed_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_notifications`
+--
+
+CREATE TABLE `pp_notifications` (
+  `id` int(11) NOT NULL,
+  `title` varchar(255) NOT NULL,
+  `message` text NOT NULL,
+  `type` enum('success','warning','error','info') NOT NULL DEFAULT 'info',
+  `is_read` tinyint(1) NOT NULL DEFAULT 0,
+  `created_at` datetime NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_system_logs`
+--
+
+CREATE TABLE `pp_system_logs` (
+  `id` int(11) NOT NULL,
+  `error_level` varchar(50) DEFAULT NULL,
+  `message` text DEFAULT NULL,
+  `file_name` varchar(255) DEFAULT NULL,
+  `line_number` int(11) DEFAULT NULL,
+  `url` text DEFAULT NULL,
+  `ip_address` varchar(100) DEFAULT NULL,
+  `created_at` datetime DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_update_logs`
+--
+
+CREATE TABLE `pp_update_logs` (
+  `id` int(11) NOT NULL,
+  `version` varchar(50) NOT NULL,
+  `status` varchar(50) NOT NULL,
+  `log` text DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
 
 --
 -- Indexes for dumped tables
@@ -571,6 +654,7 @@ ALTER TABLE `pp_customer`
 ALTER TABLE `pp_device`
   ADD PRIMARY KEY (`id`),
   ADD KEY `device_id` (`device_id`),
+  ADD KEY `brand_id` (`brand_id`),
   ADD KEY `created_date` (`created_date`,`updated_date`),
   ADD KEY `a_id` (`d_id`),
   ADD KEY `otp` (`otp`),
@@ -668,6 +752,7 @@ ALTER TABLE `pp_permission`
 ALTER TABLE `pp_sms_data`
   ADD PRIMARY KEY (`id`),
   ADD KEY `device_id` (`sender_key`,`amount`,`trx_id`),
+  ADD KEY `brand_id` (`brand_id`),
   ADD KEY `created_date` (`created_date`,`updated_date`),
   ADD KEY `number` (`number`),
   ADD KEY `balance` (`balance`),
@@ -696,6 +781,42 @@ ALTER TABLE `pp_webhook_log`
   ADD PRIMARY KEY (`id`),
   ADD KEY `ref` (`ref`),
   ADD KEY `brand_id` (`brand_id`);
+
+--
+-- Indexes for table `pp_admin_audit`
+--
+ALTER TABLE `pp_admin_audit`
+  ADD PRIMARY KEY (`id`),
+  ADD KEY `actor_activity` (`actor_id`,`id`),
+  ADD KEY `category_activity` (`category`,`id`),
+  ADD KEY `activity_time` (`created_at`);
+
+--
+-- Indexes for table `pp_migrations`
+--
+ALTER TABLE `pp_migrations`
+  ADD PRIMARY KEY (`id`),
+  ADD UNIQUE KEY `migration` (`migration`);
+
+--
+-- Indexes for table `pp_notifications`
+--
+ALTER TABLE `pp_notifications`
+  ADD PRIMARY KEY (`id`),
+  ADD KEY `unread` (`is_read`,`created_at`);
+
+--
+-- Indexes for table `pp_system_logs`
+--
+ALTER TABLE `pp_system_logs`
+  ADD PRIMARY KEY (`id`),
+  ADD KEY `level_time` (`error_level`,`created_at`);
+
+--
+-- Indexes for table `pp_update_logs`
+--
+ALTER TABLE `pp_update_logs`
+  ADD PRIMARY KEY (`id`);
 
 --
 -- AUTO_INCREMENT for dumped tables
@@ -837,6 +958,36 @@ ALTER TABLE `pp_transaction`
 -- AUTO_INCREMENT for table `pp_webhook_log`
 --
 ALTER TABLE `pp_webhook_log`
+  MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `pp_admin_audit`
+--
+ALTER TABLE `pp_admin_audit`
+  MODIFY `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `pp_migrations`
+--
+ALTER TABLE `pp_migrations`
+  MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `pp_notifications`
+--
+ALTER TABLE `pp_notifications`
+  MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `pp_system_logs`
+--
+ALTER TABLE `pp_system_logs`
+  MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `pp_update_logs`
+--
+ALTER TABLE `pp_update_logs`
   MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
 COMMIT;
 

@@ -30,4 +30,15 @@ else
     echo "[PipraPay] Configuration found. Skipping installation."
 fi
 
+# Bring the schema current before Apache accepts any request, so a re-compose
+# never serves new code against a stale schema. Additive and idempotent: on an
+# up-to-date database this costs a single SELECT.
+echo "[PipraPay] Checking schema migrations..."
+if php /usr/local/bin/pp-migrate.php; then
+    echo "[PipraPay] Schema migrations complete."
+else
+    echo "[PipraPay] WARNING: schema migrations FAILED. Starting anyway; the app may"
+    echo "[PipraPay] WARNING: misbehave until the schema is current. See output above."
+fi
+
 exec apache2-foreground

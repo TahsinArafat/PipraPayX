@@ -43,6 +43,40 @@ if (file_put_contents($appRoot . '/pp-config.php', $configContent) === false) {
     exit(1);
 }
 
+// pp-config.php is not committed, so a rebuilt container starts without it and
+// reaches this installer again even though the database volume still holds a
+// live installation. Re-importing db.sql against those tables aborts with
+// "Table already exists" and, under the entrypoint's `set -e`, kills the
+// container. Detect the existing install and stop before touching the schema.
+function ppDatabaseIsInitialized(PDO $pdo, string $prefix): bool
+{
+    try {
+        $statement = $pdo->prepare(
+            'SELECT COUNT(*) FROM information_schema.TABLES
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t'
+        );
+        $statement->execute([':t' => $prefix . 'admin']);
+
+        if ((int) $statement->fetchColumn() === 0) {
+            return false;
+        }
+
+        $rows = (int) $pdo->query("SELECT COUNT(*) FROM `{$prefix}admin`")->fetchColumn();
+
+        return $rows > 0;
+    } catch (Throwable $e) {
+        // An unreadable or half-built database is not "initialized"; let the
+        // installer proceed and surface whatever the import reports.
+        return false;
+    }
+}
+
+if (ppDatabaseIsInitialized($pdo, $db_prefix)) {
+    echo "[PipraPay] Existing installation detected - skipping schema import and admin creation.\n";
+    echo "[PipraPay] pp-config.php rewritten. Starting server.\n";
+    exit(0);
+}
+
 require $appRoot . '/pp-content/pp-include/pp-functions.php';
 
 // Import the bundled schema
@@ -56,8 +90,18 @@ if ($db_prefix !== 'pp_') {
     $sqlContent = str_replace('pp_', $db_prefix, $sqlContent);
 }
 
-foreach (splitSqlQueries($sqlContent) as $query) {
-    $pdo->exec($query);
+try {
+    foreach (splitSqlQueries($sqlContent) as $query) {
+        $pdo->exec($query);
+    }
+} catch (Throwable $e) {
+    // A database left half-built by an earlier aborted import lands here.
+    // Reporting it beats an uncaught fatal, which under `set -e` would take
+    // the container down with no explanation in the deploy log.
+    fwrite(STDERR, "[PipraPay] Schema import failed: " . $e->getMessage() . "\n");
+    fwrite(STDERR, "[PipraPay] The database may be partially initialised. Inspect it, or drop the\n");
+    fwrite(STDERR, "[PipraPay] database volume for a clean install.\n");
+    exit(1);
 }
 
 // Create the admin account (mirrors the web installer's admin step)
