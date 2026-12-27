@@ -4224,3 +4224,20 @@ class QueryBuilder
     }
 }
 
+
+/**
+ * Record an in-admin notification.
+ *
+ * Distinct from the outbound alert channels in System Settings -> Notification:
+ * those push to Telegram, Discord, WhatsApp and mail, while this fills the
+ * notification bell inside the admin panel.
+ *
+ * Lazily requires its module so the common case, where nothing is being
+ * recorded, pays no cost.
+ */
+function addNotification($title, $message, $type = "info", $context = [])
+{
+    require_once __DIR__ . '/pp-notifications.php';
+
+    return storeNotification($title, $message, $type, $context);
+}

@@ -1618,6 +1618,18 @@
                     case $path_admin:
                         $_GET['page_name'] = $param1;
 
+                        // The notification inbox is a JSON endpoint, not an admin
+                        // page, so it must not fall through to the SPA shell.
+                        if ($param1 === 'notifications_ajax') {
+                            if (file_exists(__DIR__ . '/pp-content/pp-admin/notifications_ajax.php')) {
+                                require __DIR__ . '/pp-content/pp-admin/notifications_ajax.php';
+                            } else {
+                                http_response_code(404);
+                                exit;
+                            }
+                            break;
+                        }
+
                         if(file_exists(__DIR__ . '/pp-content/pp-admin/index.php')){
                             require __DIR__ . '/pp-content/pp-admin/index.php';
                         }else{
