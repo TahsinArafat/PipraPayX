@@ -155,9 +155,9 @@ CREATE TABLE `pp_browser_log` (
   `id` int(11) NOT NULL,
   `a_id` varchar(15) NOT NULL,
   `cookie` varchar(40) NOT NULL,
-  `browser` varchar(10) NOT NULL,
+  `browser` varchar(30) NOT NULL,
   `device` varchar(10) NOT NULL,
-  `ip` varchar(15) NOT NULL,
+  `ip` varchar(45) NOT NULL,
   `status` enum('active','expired') NOT NULL DEFAULT 'active',
   `created_date` varchar(20) NOT NULL,
   `updated_date` varchar(20) NOT NULL
