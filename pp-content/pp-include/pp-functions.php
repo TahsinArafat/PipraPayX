@@ -13,6 +13,7 @@ if (date_default_timezone_get() !== 'UTC') {
 $pp_functions_loaded = true;
 
 require_once __DIR__ . '/pp-network-policy.php';
+require_once __DIR__ . '/pp-api-monitor.php';
 
 function isSecureRequest()
 {
@@ -786,6 +787,8 @@ function sendIPN(string $url, array $payload): int
 
     curl_close($ch);
 
+    ppLogWebhookFailure($url, (int) $httpCode);
+
     return $httpCode;
 }
 
@@ -825,7 +828,8 @@ function sendIPNMulti(array $jobs): array
         curl_multi_add_handle($mh, $ch);
         $handles[(int) $ch] = [
             'handle' => $ch,
-            'id' => $job['id']
+            'id' => $job['id'],
+            'url' => (string) $job['url']
         ];
     }
 
@@ -844,6 +848,8 @@ function sendIPNMulti(array $jobs): array
         }
 
         $results[$id] = $code;
+
+        ppLogWebhookFailure($item['url'], (int) $code);
 
         curl_multi_remove_handle($mh, $ch);
         curl_close($ch);

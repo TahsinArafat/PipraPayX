@@ -267,6 +267,11 @@
 
                         header('Content-Type: application/json');
 
+                        // Record any non-2xx API response into the system logs so
+                        // merchant integration failures are diagnosable from the
+                        // admin panel instead of only from server stderr.
+                        ppRegisterApiFailureMonitor((string) ($api_type ?? 'root'));
+
                         $apiKey = getAuthorizationHeader();
 
                         $params = [ ':api_key' => $apiKey ];
