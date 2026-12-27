@@ -267,7 +267,11 @@
 
                         $params = [ ':api_key' => $apiKey ];
 
-                        $response_api = json_decode(getData($db_prefix.'api','WHERE api_key = :api_key AND status = "active"', '* FROM', $params),true);
+                        // BINARY forces a case-sensitive compare. The default
+                        // utf8mb4_general_ci collation is case-insensitive, so
+                        // without it a key authenticates regardless of case and
+                        // two brands can hold keys differing only by case.
+                        $response_api = json_decode(getData($db_prefix.'api','WHERE BINARY api_key = :api_key AND status = "active"', '* FROM', $params),true);
                         if($response_api['status'] == false){
                             http_response_code(400);
 
