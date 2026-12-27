@@ -2188,6 +2188,16 @@ function pp_set_transaction_status($transactionid, $status = '', $gateway_id = '
 
             $net = money_sub(money_add($response_transaction['response'][0]['amount'], $response_transaction['response'][0]['processing_fee']), $response_transaction['response'][0]['discount_amount']);
 
+            // Every API gateway settles through here, so this single point covers
+            // their completions for the admin notification bell.
+            if (function_exists('addNotification')) {
+                addNotification("Payment Successful", money_round($net) . " " . ($response_transaction['response'][0]['currency'] ?? '') . " | " . ($gateway !== '' ? $gateway : 'Gateway') . " | " . ($response_transaction['response'][0]['ref'] ?? ''), "success", [
+                    'brand_id' => $response_transaction['response'][0]['brand_id'] ?? '',
+                    'category' => 'payments',
+                    'tx_ref'   => $response_transaction['response'][0]['ref'] ?? '',
+                ]);
+            }
+
             $all_transactions = [];
 
             $all_transactions[] = [
