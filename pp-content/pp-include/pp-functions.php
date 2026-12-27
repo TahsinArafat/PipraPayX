@@ -12,6 +12,8 @@ if (date_default_timezone_get() !== 'UTC') {
 
 $pp_functions_loaded = true;
 
+require_once __DIR__ . '/pp-network-policy.php';
+
 function isSecureRequest()
 {
     return (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
@@ -750,8 +752,15 @@ function sendIPN(string $url, array $payload): int
 {
     $json = json_encode($payload, JSON_UNESCAPED_UNICODE);
 
+    $safeOptions = ppPublicCurlOptions($url);
+
+    if ($safeOptions === null) {
+        error_log('Webhook not sent: target failed outbound policy: ' . preg_replace('/[\x00-\x1f]/', '', substr((string) $url, 0, 200)));
+        return 0;
+    }
+
     $ch = curl_init($url);
-    curl_setopt_array($ch, [
+    curl_setopt_array($ch, $safeOptions + [
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => $json,
         CURLOPT_HTTPHEADER => [
@@ -764,8 +773,6 @@ function sendIPN(string $url, array $payload): int
         CURLOPT_TIMEOUT => 5,
         CURLOPT_FORBID_REUSE => true,
         CURLOPT_NOSIGNAL => true,
-        CURLOPT_SSL_VERIFYPEER => true,
-        CURLOPT_SSL_VERIFYHOST => 2,
         CURLOPT_WRITEFUNCTION => function ($ch, $data) {
             return strlen($data); },
     ]);
@@ -791,8 +798,16 @@ function sendIPNMulti(array $jobs): array
     foreach ($jobs as $job) {
         $json = json_encode($job['payload'], JSON_UNESCAPED_UNICODE);
 
+        $safeOptions = ppPublicCurlOptions($job['url']);
+
+        if ($safeOptions === null) {
+            error_log('Webhook not sent: target failed outbound policy: ' . preg_replace('/[\x00-\x1f]/', '', substr((string) $job['url'], 0, 200)));
+            $results[$job['id']] = 0;
+            continue;
+        }
+
         $ch = curl_init($job['url']);
-        curl_setopt_array($ch, [
+        curl_setopt_array($ch, $safeOptions + [
             CURLOPT_POST => true,
             CURLOPT_POSTFIELDS => $json,
             CURLOPT_HTTPHEADER => [
@@ -804,8 +819,6 @@ function sendIPNMulti(array $jobs): array
             CURLOPT_TIMEOUT => 5,
             CURLOPT_FORBID_REUSE => true,
             CURLOPT_NOSIGNAL => true,
-            CURLOPT_SSL_VERIFYPEER => true,
-            CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_WRITEFUNCTION => fn($ch, $data) => strlen($data),
         ]);
 
