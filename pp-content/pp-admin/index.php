@@ -405,6 +405,16 @@
                 </a>
               </li>
 
+              <!-- System Logs -->
+              <?php if (canAccessPage(json_decode($global_response_permission['response'][0]['permission'], true), 'system_settings', $global_user_response['response'][0]['role']) && ($global_user_response['response'][0]['role'] ?? '') === 'admin'): ?>
+              <li class="nav-item nav-item-system-logs" onclick="load_content('System Logs','<?php echo $site_url.$path_admin ?>/system-logs','nav-item-system-logs')">
+                <a href="javascript:void(0)" class="nav-link d-flex align-items-center rounded">
+                  <span class="nav-link-icon d-inline-flex align-items-center justify-content-center"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-report-analytics"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M9 5h-2a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-12a2 2 0 0 0 -2 -2h-2" /><path d="M9 3h6v4h-6l0 -4" /><path d="M9 12h2v5h-2z" /><path d="M13 9h2v8h-2z" /><path d="M17 14h2v3h-2z" /></svg></span>
+                  <span class="nav-link-title ms-2">System Logs</span>
+                </a>
+              </li>
+              <?php endif; ?>
+
               <!-- Activities -->
               <li class="nav-item nav-item-activities" onclick="load_content('Activities','<?php echo $site_url.$path_admin ?>/activities','nav-item-activities')">
                 <a href="javascript:void(0)" class="nav-link d-flex align-items-center rounded">
