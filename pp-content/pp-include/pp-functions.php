@@ -749,6 +749,33 @@ function getDomainValue($input)
     return strtolower($host);
 }
 
+/**
+ * Text direction for the checkout language. Arabic and Urdu read right to left,
+ * and the theme templates put this straight into the <html dir> attribute.
+ */
+function pp_lang_dir(?string $lang = null): string
+{
+    $code = strtolower(trim((string) ($lang ?: ($_SESSION['ui_language'] ?? $_COOKIE['pp_ui_lang'] ?? 'en'))));
+
+    return in_array($code, ['ar', 'ur', 'fa', 'he'], true) ? 'rtl' : 'ltr';
+}
+
+/**
+ * Validate a merchant-supplied invoice background image before it reaches a
+ * style attribute. Rejects anything that could break out of the url() token or
+ * carry markup, rather than escaping it at the point of use.
+ */
+function ppSafeInvoiceBackground(mixed $url): string
+{
+    if (!is_string($url)
+        || !preg_match('~\A(?:https://[^/]+/|/(?!/))[^\s<>"\'\\\\();]+\z~i', $url)
+        || strpbrk($url, "\"'\\();<>") !== false) {
+        return '';
+    }
+
+    return $url;
+}
+
 function sendIPN(string $url, array $payload): int
 {
     $json = json_encode($payload, JSON_UNESCAPED_UNICODE);
