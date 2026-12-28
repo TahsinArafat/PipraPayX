@@ -527,6 +527,38 @@ CREATE TABLE `pp_migrations` (
 -- --------------------------------------------------------
 
 --
+-- Table structure for table `pp_notification_meta`
+--
+
+CREATE TABLE `pp_notification_meta` (
+  `notification_id` int(11) NOT NULL,
+  `brand_id` varchar(40) NOT NULL DEFAULT '',
+  `recipient` varchar(40) NOT NULL DEFAULT '',
+  `category` varchar(20) NOT NULL,
+  `target` varchar(100) NOT NULL DEFAULT '',
+  `dedup_key` char(64) DEFAULT NULL,
+  PRIMARY KEY (`notification_id`),
+  UNIQUE KEY `dedup_key` (`dedup_key`),
+  KEY `audience` (`brand_id`,`recipient`,`category`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_notification_state`
+--
+
+CREATE TABLE `pp_notification_state` (
+  `notification_id` int(11) NOT NULL,
+  `user_id` varchar(40) NOT NULL,
+  `is_read` tinyint(1) NOT NULL DEFAULT '0',
+  `dismissed` tinyint(1) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`user_id`,`notification_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
 -- Table structure for table `pp_notifications`
 --
 
@@ -569,6 +601,23 @@ CREATE TABLE `pp_update_logs` (
   `log` text DEFAULT NULL,
   `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_bank_auto_checkout`
+--
+
+CREATE TABLE `pp_bank_auto_checkout` (
+  `transaction_id` bigint(20) unsigned NOT NULL,
+  `gateway_id` varchar(50) NOT NULL,
+  `expected_amount` decimal(20,8) NOT NULL,
+  `processing_fee` decimal(20,8) NOT NULL,
+  `discount_amount` decimal(20,8) NOT NULL,
+  `expires_at` datetime NOT NULL,
+  PRIMARY KEY (`transaction_id`,`gateway_id`),
+  KEY `gateway_expiry` (`gateway_id`,`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
 --
 -- Indexes for dumped tables

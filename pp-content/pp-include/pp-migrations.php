@@ -305,5 +305,27 @@
                     }
                 },
             ],
+            [
+                'id' => '2026_12_28_bank_auto_checkout',
+                'run' => static function (PDO $pdo, string $prefix): void {
+                    // Holds the expected amount for a bank checkout while its SMS
+                    // is awaited, so an arriving bank SMS can be matched back to
+                    // the order that is still open.
+                    $table = $prefix . 'bank_auto_checkout';
+
+                    if (!ppMigrationTableExists($pdo, $table)) {
+                        $pdo->exec("CREATE TABLE `{$table}` (
+                            `transaction_id` bigint(20) unsigned NOT NULL,
+                            `gateway_id` varchar(50) NOT NULL,
+                            `expected_amount` decimal(20,8) NOT NULL,
+                            `processing_fee` decimal(20,8) NOT NULL,
+                            `discount_amount` decimal(20,8) NOT NULL,
+                            `expires_at` datetime NOT NULL,
+                            PRIMARY KEY (`transaction_id`,`gateway_id`),
+                            KEY `gateway_expiry` (`gateway_id`,`expires_at`)
+                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+                    }
+                },
+            ],
         ];
     }

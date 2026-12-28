@@ -9449,6 +9449,39 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                             if(isset($gateway_info['verify_by']) && $gateway_info['verify_by'] == "trxid"){
                                                 $trxid = escape_string($_POST['trxid'] ?? '');
 
+                                                // Bank gateways with verification_mode=auto match the
+                                                // incoming bank SMS instead of holding the payment for
+                                                // manual review. Only applies when an SMS for this
+                                                // order has already been received.
+                                                $isAutoBank = ($gateway_info['tab'] ?? '') === 'bank'
+                                                    && !empty($gateway_info['sender_key'])
+                                                    && (($options['verification_mode'] ?? 'manual') === 'auto');
+
+                                                if ($isAutoBank) {
+                                                    try {
+                                                        pp_register_bank_auto_checkout(
+                                                            $transaction_id,
+                                                            $response_gateway['response'][0],
+                                                            $convertedAmount,
+                                                            $totalProcessingFee,
+                                                            $totalDiscount
+                                                        );
+
+                                                        if (pp_retry_bank_checkout_sms(
+                                                            $response_transaction['response'][0],
+                                                            $gateway_info['sender_key'],
+                                                            (string) ($options['account_number'] ?? ''),
+                                                            money_round($convertedAmount, 2),
+                                                            $response_brand['response'][0]['payment_tolerance'] ?? 0
+                                                        )) {
+                                                            echo json_encode(['status' => 'true', 'title' => 'Payment Received', 'message' => 'Your payment has been verified automatically.', 'redirect' => pp_checkout_address($transaction_id)]);
+                                                            exit;
+                                                        }
+                                                    } catch (Throwable $error) {
+                                                        error_log('Bank SMS verification could not be completed: ' . $error->getMessage());
+                                                    }
+                                                }
+
                                                 if($trxid == ""){
                                                     echo json_encode(['status' => "false", 'title' => 'Missing Transaction ID', 'message' => 'The Transaction ID field cannot be empty. Please provide a valid Transaction ID.']);
                                                 }else{
