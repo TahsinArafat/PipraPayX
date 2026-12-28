@@ -966,6 +966,69 @@ function senderWhitelist(?string $sender = null, ?string $providerKey = null, st
             'balance_verify' => 'true',
             'senders' => ['09638-900800'],
         ],
+        // Bank senders. Without these the admin SMS form cannot create a bank
+        // record at all (its Payment Method list is built from this array), so
+        // a bank payment could never be matched to its SMS.
+        'city_bank' => [
+            'name' => 'City Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['CITY BANK', 'CITYBANK'],
+        ],
+        'brac_bank' => [
+            'name' => 'BRAC Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['BRACBANK', 'BRAC BANK'],
+        ],
+        'dbbl_bank' => [
+            'name' => 'Dutch-Bangla Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => [],
+        ],
+        'dhaka_bank' => [
+            'name' => 'Dhaka Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['DHAKA BANK'],
+        ],
+        'bank_asia' => [
+            'name' => 'Bank Asia',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['BANK ASIA'],
+        ],
+        'ab_bank' => [
+            'name' => 'AB Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['AB BANK', 'AB BANK PLC', 'ABBANK'],
+        ],
+        'eastern_bank' => [
+            'name' => 'Eastern Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['EBL', 'Eastern Bank'],
+        ],
+        'ucb_bank' => [
+            'name' => 'UCB Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['UCB', 'UCBL'],
+        ],
+        'janata_bank' => [
+            'name' => 'Janata Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['JANATA BANK', 'JANATABANK', 'JBPLC'],
+        ],
+        'prime_bank' => [
+            'name' => 'Prime Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['PRIME BANK', 'PRIMEBANK', 'Prime Bank', 'PrimeBank'],
+        ],
     ];
 
     if ($mode === 'senders') {
