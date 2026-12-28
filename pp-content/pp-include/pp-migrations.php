@@ -277,5 +277,33 @@
                     ppMigrationAddIndex($pdo, $prefix . 'webhook_log', 'brand_id', 'KEY `brand_id` (`brand_id`)');
                 },
             ],
+            [
+                'id' => '2026_12_28_sms_data_bank_type',
+                'run' => static function (PDO $pdo, string $prefix): void {
+                    // The bank gateways added in Tier 1 declare sender_type 'Bank',
+                    // and SMS matching compares the type column against it. The enum
+                    // here stopped at Personal/Agent/Merchant, so a bank record
+                    // either failed to insert under STRICT_TRANS_TABLES or could
+                    // never match. Widen both tables that carry the enum.
+                    foreach ([$prefix . 'sms_data', $prefix . 'balance_verification'] as $table) {
+                        if (!ppMigrationColumnExists($pdo, $table, 'type')) {
+                            continue;
+                        }
+
+                        $query = $pdo->prepare(
+                            'SELECT COLUMN_TYPE FROM information_schema.COLUMNS
+                             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND COLUMN_NAME = :c'
+                        );
+                        $query->execute([':t' => $table, ':c' => 'type']);
+                        $current = (string) $query->fetchColumn();
+
+                        if (stripos($current, "'Bank'") !== false) {
+                            continue;
+                        }
+
+                        $pdo->exec("ALTER TABLE `{$table}` MODIFY `type` enum('Personal','Agent','Merchant','Bank') NOT NULL DEFAULT 'Personal'");
+                    }
+                },
+            ],
         ];
     }
