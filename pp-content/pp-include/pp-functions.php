@@ -636,6 +636,16 @@ function reconcilePendingTransactions(): array
                     $net = money_sub(money_add((string)$row['amount'], (string)$row['processing_fee']), (string)$row['discount_amount']);
                     $timezone = ($brand['timezone'] === '--' || empty($brand['timezone'])) ? 'Asia/Dhaka' : $brand['timezone'];
 
+                    // Manual MFS and bank payments settle here rather than through
+                    // pp_set_transaction_status(), so they need their own hook.
+                    if (function_exists('addNotification')) {
+                        addNotification("Payment Successful", money_round($net) . " " . ($row['currency'] ?? '') . " | " . ($gateway !== '' ? $gateway : 'Gateway') . " | " . ($row['ref'] ?? ''), "success", [
+                            'brand_id' => $brand['brand_id'],
+                            'category' => 'payments',
+                            'tx_ref'   => $row['ref'] ?? '',
+                        ]);
+                    }
+
                     $row['status'] = 'completed';
                     $payload = buildTransactionPayload($row, $customer_info, $gateway, (string)$sms['number'], $net, $metadata, (string)$timezone);
                     $all_transactions[] = $payload;

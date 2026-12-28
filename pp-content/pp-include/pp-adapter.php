@@ -9478,6 +9478,14 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
 
                                                             $customer_info = json_decode($response_transaction['response'][0]['customer_info'], true) ?: [];
 
+                                                            if (function_exists('addNotification')) {
+                                                                addNotification("Payment Pending Review", money_round($response_transaction['response'][0]['amount']) . " " . ($response_transaction['response'][0]['currency'] ?? '') . " | " . ($gateway !== '' ? $gateway : 'Gateway') . " | " . ($response_transaction['response'][0]['ref'] ?? ''), "warning", [
+                                                                    'brand_id' => $response_brand['response'][0]['brand_id'],
+                                                                    'category' => 'payments',
+                                                                    'tx_ref'   => $response_transaction['response'][0]['ref'] ?? '',
+                                                                ]);
+                                                            }
+
                                                             $all_transactions[] = [
                                                                 "pp_id" => $response_transaction['response'][0]['ref'],
                                                                 "full_name" => $customer_info['name'] ?? 'N/A',
@@ -9538,6 +9546,14 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                                             $gateway = $response_gateway['response'][0]['name'] ?? '';
 
                                                             $customer_info = json_decode($response_transaction['response'][0]['customer_info'], true) ?: [];
+
+                                                            if (function_exists('addNotification')) {
+                                                                addNotification("Payment Pending Review", money_round($response_transaction['response'][0]['amount']) . " " . ($response_transaction['response'][0]['currency'] ?? '') . " | " . ($gateway !== '' ? $gateway : 'Gateway') . " | " . ($response_transaction['response'][0]['ref'] ?? ''), "warning", [
+                                                                    'brand_id' => $response_brand['response'][0]['brand_id'],
+                                                                    'category' => 'payments',
+                                                                    'tx_ref'   => $response_transaction['response'][0]['ref'] ?? '',
+                                                                ]);
+                                                            }
 
                                                             $all_transactions[] = [
                                                                 "pp_id" => $response_transaction['response'][0]['ref'],
