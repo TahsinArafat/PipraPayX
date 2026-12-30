@@ -9361,6 +9361,128 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                 }
             }
 
+            if ($action == "webhook-log-resend") {
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] == 'admin' || empty($global_user_response['response'][0]['role']))) {
+                    $whId = intval($_POST['id'] ?? 0);
+                    $pdo = connectDatabase();
+                    if ($whId <= 0 || !$pdo) {
+                        echo ppAdminAuditJson(['status' => 'false', 'title' => 'Invalid Request', 'message' => 'Invalid webhook log ID.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+                    $st = $pdo->prepare("SELECT * FROM `{$db_prefix}webhook_log` WHERE id = ? LIMIT 1");
+                    $st->execute([$whId]);
+                    $row = $st->fetch(PDO::FETCH_ASSOC);
+                    if (!$row) {
+                        echo ppAdminAuditJson(['status' => 'false', 'title' => 'Not Found', 'message' => 'Webhook log entry not found.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+                    $payloadArr = json_decode((string)($row['payload'] ?? ''), true);
+                    if (!is_array($payloadArr)) {
+                        $payloadArr = [];
+                    }
+                    $resMap = sendIPNMulti([[
+                        'id'      => $row['id'],
+                        'url'     => (string)$row['url'],
+                        'payload' => $payloadArr,
+                    ]]);
+                    $code = (int)($resMap[$row['id']] ?? 0);
+                    $delivered = function_exists('ppWebhookDelivered') ? ppWebhookDelivered($code) : ($code >= 200 && $code < 300);
+                    $newAttempts = ((int)($row['attempts'] ?? 0)) + 1;
+                    $limit = get_env('geneal-application-settings-webhook_attempts_limit');
+                    $limit = ($limit === '' || $limit === '--' || (int)$limit < 1) ? 5 : (int)$limit;
+                    $newStatus = $delivered ? 'completed' : ($newAttempts >= $limit ? 'canceled' : 'pending');
+                    $now = getCurrentDatetime('Y-m-d H:i:s');
+                    $up = $pdo->prepare("UPDATE `{$db_prefix}webhook_log` SET attempts = ?, http_code = ?, status = ?, updated_date = ? WHERE id = ?");
+                    $up->execute([$newAttempts, (string)$code, $newStatus, $now, $whId]);
+                    echo ppAdminAuditJson([
+                        'status' => $delivered ? 'true' : 'false',
+                        'title' => $delivered ? 'Webhook Delivered' : 'Delivery Failed',
+                        'message' => $delivered
+                            ? 'Webhook accepted by destination (HTTP ' . $code . ').'
+                            : ($code === 0 ? 'Webhook blocked or unreachable (HTTP 0).' : 'Destination returned HTTP ' . $code . '.'),
+                        'http_code' => $code,
+                        'new_status' => $newStatus,
+                        'attempts' => $newAttempts,
+                        'updated_date' => $now,
+                        'csrf_token' => $new_csrf_token
+                    ]);
+                } else {
+                    echo ppAdminAuditJson(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to perform this action.', 'csrf_token' => $new_csrf_token]);
+                }
+                exit();
+            }
+
+            if ($action == "webhook-log-retry-pending") {
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] == 'admin' || empty($global_user_response['response'][0]['role']))) {
+                    $pdo = connectDatabase();
+                    if (!$pdo) {
+                        echo ppAdminAuditJson(['status' => 'false', 'title' => 'Error', 'message' => 'Database connection failed.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+                    $limit = get_env('geneal-application-settings-webhook_attempts_limit');
+                    $limit = ($limit === '' || $limit === '--' || (int)$limit < 1) ? 5 : (int)$limit;
+                    $st = $pdo->query("SELECT * FROM `{$db_prefix}webhook_log` WHERE status = 'pending' ORDER BY id ASC LIMIT 20");
+                    $rows = $st ? $st->fetchAll(PDO::FETCH_ASSOC) : [];
+                    if (empty($rows)) {
+                        echo ppAdminAuditJson(['status' => 'true', 'title' => 'Nothing Pending', 'message' => 'There are no pending webhooks to retry.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+                    $jobs = [];
+                    foreach ($rows as $r) {
+                        $p = json_decode((string)($r['payload'] ?? ''), true);
+                        $jobs[] = [
+                            'id'       => $r['id'],
+                            'url'      => (string)$r['url'],
+                            'payload'  => is_array($p) ? $p : [],
+                        ];
+                    }
+                    $resMap = sendIPNMulti($jobs);
+                    $okCount = 0;
+                    $failCount = 0;
+                    $now = getCurrentDatetime('Y-m-d H:i:s');
+                    $up = $pdo->prepare("UPDATE `{$db_prefix}webhook_log` SET attempts = ?, http_code = ?, status = ?, updated_date = ? WHERE id = ?");
+                    foreach ($jobs as $job) {
+                        $code = (int)($resMap[$job['id']] ?? 0);
+                        $delivered = function_exists('ppWebhookDelivered') ? ppWebhookDelivered($code) : ($code >= 200 && $code < 300);
+                        if ($delivered) { $okCount++; } else { $failCount++; }
+                        $attempts = ((int)($rows[array_search($job['id'], array_column($rows, 'id'), true)]['attempts'] ?? 0)) + 1;
+                        $newStatus = $delivered ? 'completed' : ($attempts >= $limit ? 'canceled' : 'pending');
+                        $up->execute([$attempts, (string)$code, $newStatus, $now, $job['id']]);
+                    }
+                    echo ppAdminAuditJson([
+                        'status' => 'true',
+                        'title' => 'Retry Complete',
+                        'message' => "Processed " . count($jobs) . " pending webhooks: {$okCount} delivered, {$failCount} failed.",
+                        'csrf_token' => $new_csrf_token
+                    ]);
+                } else {
+                    echo ppAdminAuditJson(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to perform this action.', 'csrf_token' => $new_csrf_token]);
+                }
+                exit();
+            }
+
+            if ($action == "webhook-log-clear") {
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] == 'admin' || empty($global_user_response['response'][0]['role']))) {
+                    $pdo = connectDatabase();
+                    $scope = trim((string)($_POST['scope'] ?? 'completed'));
+                    if ($pdo) {
+                        if ($scope === 'all') {
+                            $pdo->exec("TRUNCATE TABLE `{$db_prefix}webhook_log`");
+                            $msg = 'All webhook delivery logs have been cleared.';
+                        } else {
+                            $pdo->exec("DELETE FROM `{$db_prefix}webhook_log` WHERE status = 'completed'");
+                            $msg = 'Completed webhook logs have been cleared.';
+                        }
+                        echo ppAdminAuditJson(['status' => 'true', 'title' => 'Logs Cleared', 'message' => $msg, 'csrf_token' => $new_csrf_token]);
+                    } else {
+                        echo ppAdminAuditJson(['status' => 'false', 'title' => 'Error', 'message' => 'Database connection failed.', 'csrf_token' => $new_csrf_token]);
+                    }
+                } else {
+                    echo ppAdminAuditJson(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to perform this action.', 'csrf_token' => $new_csrf_token]);
+                }
+                exit();
+            }
+
         }
 
         exit();
