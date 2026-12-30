@@ -187,6 +187,7 @@ function ppCommitPayment(
         }
         $db->commit();
         if (function_exists('ppAdminAuditWriteResult')) ppAdminAuditWriteResult(1, false);
+        ppQueuePaymentPushEvent($id, $brand, (string) ($payment['ref'] ?? ''), (string) $changes['status']);
         return true;
     } catch (InvalidArgumentException $error) {
         if ($db->inTransaction()) $db->rollBack();
@@ -243,6 +244,7 @@ function ppMarkPaymentPending(array $payment, array $changes): string
             return 'closed';
         }
         $db->commit();
+        ppQueuePaymentPushEvent($id, $brand, (string) ($payment['ref'] ?? ''), 'pending');
         return 'ok';
     } catch (Throwable $error) {
         if ($db->inTransaction()) $db->rollBack();
@@ -284,10 +286,12 @@ function ppApprovePendingPayment(array $payment): array
         $manual = connectDatabase()->prepare("UPDATE `{$db_prefix}transaction` SET status = 'completed', updated_date = ?
             WHERE id = ? AND brand_id = ? AND status = 'pending'");
         $manual->execute([getCurrentDatetime('Y-m-d H:i:s'), $payment['id'], $payment['brand_id']]);
+        if ($manual->rowCount() !== 1) {
+            return ['ok' => false, 'message' => 'Payment already claimed or unavailable for approval.'];
+        }
 
-        return $manual->rowCount() === 1
-            ? ['ok' => true, 'message' => '']
-            : ['ok' => false, 'message' => 'Payment already claimed or unavailable for approval.'];
+        ppQueuePaymentPushEvent((int) $payment['id'], (string) $payment['brand_id'], (string) ($payment['ref'] ?? ''), 'completed');
+        return ['ok' => true, 'message' => ''];
     }
 
     $sms = null;

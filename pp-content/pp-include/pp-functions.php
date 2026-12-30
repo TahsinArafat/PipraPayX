@@ -22,6 +22,7 @@ require_once __DIR__ . '/pp-payment-settlement.php';
 require_once __DIR__ . '/pp-login-sessions.php';
 require_once __DIR__ . '/pp-companion-payments.php';
 require_once __DIR__ . '/pp-auth-policy.php';
+require_once __DIR__ . '/pp-payment-push-outbox.php';
 
 function isSecureRequest()
 {
@@ -2362,6 +2363,13 @@ function pp_set_transaction_status($transactionid, $status = '', $gateway_id = '
             $condition = 'id ="' . $response_transaciton['response'][0]['id'] . '"';
 
             updateData($db_prefix . 'transaction', $columns, $values, $condition);
+
+            ppQueuePaymentPushEvent(
+                (int) $response_transaciton['response'][0]['id'],
+                (string) $response_transaciton['response'][0]['brand_id'],
+                (string) $response_transaciton['response'][0]['ref'],
+                'completed'
+            );
 
             $params = [':ref' => $response_transaciton['response'][0]['ref'], ':status' => 'completed'];
 
@@ -4797,9 +4805,12 @@ function pp_try_auto_verify_pending_bank_sms(string $sender_key, string $masked_
     // Confirm the row actually moved before reporting success, because
     // insertData/updateData swallow their errors.
     $committed = json_decode(getData($db_prefix . 'transaction', 'WHERE id = "' . (int) $txn['id'] . '" AND status = "completed"'), true);
+
     if (empty($committed['status']) || empty($committed['response'])) {
         return false;
     }
+
+    ppQueuePaymentPushEvent((int) $txn['id'], (string) $txn['brand_id'], (string) ($txn['ref'] ?? ''), 'completed');
 
     $txn['processing_fee'] = $txn['bank_fee'] ?? $txn['processing_fee'];
     $txn['discount_amount'] = $txn['bank_discount'] ?? $txn['discount_amount'];

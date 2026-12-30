@@ -9886,7 +9886,9 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
         // identified by the device token, never by an admin session: the
         // token resolves to one paired device, which resolves to one brand.
         if (in_array($action, ['pending-payment-count', 'pending-payments', 'pending-payment-decision',
-            'payment-summary', 'payment-detail'], true)) {
+            'payment-summary', 'payment-detail',
+            'payment-push-settings', 'payment-push-enable', 'payment-push-disable',
+            'payment-push-summary', 'payment-push-detail'], true)) {
             header('Content-Type: application/json; charset=UTF-8');
             header('Cache-Control: no-store');
             $respond = static function (array $result): void {
@@ -9907,6 +9909,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                         'message' => $context['code'] === 'PAIR_REQUIRED'
                             ? 'Scan a fresh device QR code from the website to enable payment review.'
                             : 'This device no longer has access to this brand’s transactions.']);
+                    exit;
+                }
+
+                if (in_array($action, ['payment-push-settings', 'payment-push-enable', 'payment-push-disable',
+                    'payment-push-summary', 'payment-push-detail'], true)) {
+                    require_once __DIR__ . '/pp-payment-push-api.php';
+                    $respond(ppPaymentPushApi($db, $db_prefix, $context, $action, $_POST));
                     exit;
                 }
 
