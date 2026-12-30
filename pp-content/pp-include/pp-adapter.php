@@ -2988,7 +2988,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                     $search_input = escape_string($_POST['search_input'] ?? '');
                     $show_limit = escape_string($_POST['show_limit'] ?? 5);
 
-                    $tabType = escape_string($_POST['tabType'] ?? '');
+                    $tabType = escape_string($_POST['tabType'] ?? 'all');
+
+                    // An omitted or empty tab means no status filter. Without
+                    // this the guard below adds status = '' and matches nothing.
+                    if ($tabType === '' || $tabType === '--') {
+                        $tabType = 'all';
+                    }
 
                     /* Filters */
                     $filter_status = escape_string($_POST['filter_status'] ?? '');
@@ -3349,7 +3355,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                     $search_input = escape_string($_POST['search_input'] ?? '');
                     $show_limit = escape_string($_POST['show_limit'] ?? 5);
 
-                    $tabType = escape_string($_POST['tabType'] ?? '');
+                    $tabType = escape_string($_POST['tabType'] ?? 'all');
+
+                    // An omitted or empty tab means no status filter. Without
+                    // this the guard below adds status = '' and matches nothing.
+                    if ($tabType === '' || $tabType === '--') {
+                        $tabType = 'all';
+                    }
 
                     /* Filters */
                     $filter_status = escape_string($_POST['filter_status'] ?? '');
@@ -6112,7 +6124,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                     $search_input = escape_string($_POST['search_input'] ?? '');
                     $show_limit = escape_string($_POST['show_limit'] ?? 5);
 
-                    $tabType = escape_string($_POST['tabType'] ?? '');
+                    $tabType = escape_string($_POST['tabType'] ?? 'all');
+
+                    // An omitted or empty tab means no status filter. Without
+                    // this the guard below adds status = '' and matches nothing.
+                    if ($tabType === '' || $tabType === '--') {
+                        $tabType = 'all';
+                    }
 
                     /* Filters */
                     $filter_status = escape_string($_POST['filter_status'] ?? '');
@@ -6738,7 +6756,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                     $search_input = escape_string($_POST['search_input'] ?? '');
                     $show_limit = escape_string($_POST['show_limit'] ?? 5);
 
-                    $tabType = escape_string($_POST['tabType'] ?? '');
+                    $tabType = escape_string($_POST['tabType'] ?? 'all');
+
+                    // An omitted or empty tab means no status filter. Without
+                    // this the guard below adds status = '' and matches nothing.
+                    if ($tabType === '' || $tabType === '--') {
+                        $tabType = 'all';
+                    }
 
                     /* Filters */
                     $filter_status = escape_string($_POST['filter_status'] ?? '');
@@ -8021,7 +8045,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                     $search_input = escape_string($_POST['search_input'] ?? '');
                     $show_limit = escape_string($_POST['show_limit'] ?? 5);
 
-                    $tabType = escape_string($_POST['tabType'] ?? '');
+                    $tabType = escape_string($_POST['tabType'] ?? 'all');
+
+                    // An omitted or empty tab means no status filter. Without
+                    // this the guard below adds status = '' and matches nothing.
+                    if ($tabType === '' || $tabType === '--') {
+                        $tabType = 'all';
+                    }
 
                     /* Filters */
                     $filter_status = escape_string($_POST['filter_status'] ?? '');
