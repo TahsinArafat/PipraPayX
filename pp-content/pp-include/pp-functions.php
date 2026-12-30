@@ -23,6 +23,7 @@ require_once __DIR__ . '/pp-login-sessions.php';
 require_once __DIR__ . '/pp-companion-payments.php';
 require_once __DIR__ . '/pp-auth-policy.php';
 require_once __DIR__ . '/pp-payment-push-outbox.php';
+require_once __DIR__ . '/pp-telegram-alert.php';
 
 function isSecureRequest()
 {
@@ -4467,7 +4468,25 @@ function addNotification($title, $message, $type = "info", $context = [])
 {
     require_once __DIR__ . '/pp-notifications.php';
 
-    return storeNotification($title, $message, $type, $context);
+    $stored = storeNotification($title, $message, $type, $context);
+
+    // Mirror payment notifications to the brand's Telegram chat(s). Failure
+    // here must never affect the stored notification.
+    try {
+        $brandId = trim((string) ($context['brand_id'] ?? ''));
+        if ($brandId !== '') {
+            $tLower = strtolower((string) $title);
+            $txRef = trim((string) ($context['tx_ref'] ?? ''));
+            if (strpos($tLower, 'payment successful') !== false || strpos($tLower, 'payment received') !== false || strpos($tLower, 'payment approved') !== false) {
+                ppSendTelegramAlert($brandId, (string) $title, (string) $message, 'completed', null, $txRef);
+            } elseif (strpos($tLower, 'pending review') !== false || strpos($tLower, 'payment pending') !== false) {
+                ppSendTelegramAlert($brandId, (string) $title, (string) $message, 'pending', null, $txRef);
+            }
+        }
+    } catch (Throwable $ignore) {
+    }
+
+    return $stored;
 }
 function pp_match_masked_account(string $fullAccount, string $maskedAccount): bool {
     $full   = preg_replace('/[\s\-]+/', '', trim($fullAccount));

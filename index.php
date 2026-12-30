@@ -277,6 +277,15 @@
                     case 'api':
                         $api_type = $segments[1] ?? null;
 
+                        // Telegram's 2-way bot calls back here. It authenticates
+                        // with the webhook secret header, not an API key, so it
+                        // must be handled before the merchant-key check below.
+                        if ($api_type === 'telegram-webhook' && !empty($segments[2])) {
+                            require_once __DIR__ . '/pp-content/pp-include/pp-telegram-bot.php';
+                            ppHandleTelegramWebhook((string) $segments[2]);
+                            exit;
+                        }
+
                         header('Content-Type: application/json');
 
                         // Record any non-2xx API response into the system logs so

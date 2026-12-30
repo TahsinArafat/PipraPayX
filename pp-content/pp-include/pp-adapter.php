@@ -5583,6 +5583,121 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                 }
             }
 
+            if($action == "brand-telegram-save"){
+                if($global_user_login == true){
+                    $tgPerms = json_decode($global_response_permission['response'][0]['permission'] ?? '{}', true);
+                    $tgRole = $global_user_response['response'][0]['role'] ?? 'staff';
+                    if (!canAccessPage($tgPerms, 'brand_settings', $tgRole) || !hasPermission($tgPerms, 'brand_settings', 'edit', $tgRole)) {
+                        echo json_encode(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to update Telegram alert settings.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    $activeBrandId = (string) ($global_response_brand['response'][0]['brand_id'] ?? '');
+                    $tgStatus    = (($_POST['telegram_alert_status'] ?? 'disabled') === 'enabled') ? 'enabled' : 'disabled';
+                    $tgToken     = trim((string) ($_POST['telegram_bot_token'] ?? ''));
+                    if ($tgToken === '') $tgToken = trim((string) get_env('telegram_bot_token', $activeBrandId));
+                    if ($tgToken === '--') $tgToken = '';
+                    $tgChatId    = trim((string) ($_POST['telegram_chat_id'] ?? ''));
+                    if ($tgChatId === '' && $tgStatus === 'enabled') $tgChatId = trim((string) get_env('telegram_chat_id', $activeBrandId));
+                    if ($tgChatId === '--') $tgChatId = '';
+                    $tgCompleted = (($_POST['telegram_alert_completed'] ?? '1') === '1') ? '1' : '0';
+                    $tgPending   = (($_POST['telegram_alert_pending'] ?? '1') === '1') ? '1' : '0';
+                    $tgTwoWay    = (($_POST['telegram_two_way_enabled'] ?? '0') === '1') ? '1' : '0';
+                    $tgConfirm   = (($_POST['telegram_confirm_actions'] ?? '1') === '1') ? '1' : '0';
+
+                    if ($tgStatus === 'enabled') {
+                        if (!preg_match('/^\d+:[A-Za-z0-9_-]{20,}$/', $tgToken)) {
+                            echo json_encode(['status' => 'false', 'title' => 'Invalid Bot Token', 'message' => 'Please enter a valid Telegram Bot Token from @BotFather.', 'csrf_token' => $new_csrf_token]);
+                            exit();
+                        }
+
+                        $chatParts = preg_split('/[\s,;]+/', $tgChatId) ?: [];
+                        $validChats = [];
+                        foreach ($chatParts as $cp) {
+                            $cp = trim($cp);
+                            if ($cp === '') continue;
+                            if (!preg_match('/^(-?\d{5,20}|@[A-Za-z0-9_]{5,64})$/', $cp)) {
+                                echo json_encode(['status' => 'false', 'title' => 'Invalid Chat ID', 'message' => 'Invalid Chat ID "' . $cp . '". Use numeric IDs, group IDs (-100...), or @channel separated by commas.', 'csrf_token' => $new_csrf_token]);
+                                exit();
+                            }
+                            $validChats[$cp] = $cp;
+                        }
+                        if (empty($validChats)) {
+                            echo json_encode(['status' => 'false', 'title' => 'Invalid Chat ID', 'message' => 'Please enter at least one valid numeric Chat ID or @channel username.', 'csrf_token' => $new_csrf_token]);
+                            exit();
+                        }
+                        $tgChatId = implode(', ', array_values($validChats));
+                    }
+
+                    $prevTwoWay = get_env('telegram_two_way_enabled', $activeBrandId, '0') === '1';
+                    $prevWebhookActive = get_env('telegram_webhook_active', $activeBrandId, '0') === '1';
+
+                    set_env('telegram_alert_status', $tgStatus, $activeBrandId);
+                    set_env('telegram_bot_token', $tgToken !== '' ? $tgToken : '--', $activeBrandId);
+                    set_env('telegram_chat_id', $tgChatId !== '' ? $tgChatId : '--', $activeBrandId);
+                    set_env('telegram_alert_completed', $tgCompleted, $activeBrandId);
+                    set_env('telegram_alert_pending', $tgPending, $activeBrandId);
+                    set_env('telegram_two_way_enabled', $tgTwoWay, $activeBrandId);
+                    set_env('telegram_confirm_actions', $tgConfirm, $activeBrandId);
+
+                    $wantWebhook = ($tgStatus === 'enabled' && $tgTwoWay === '1');
+                    $saveMsg = 'Telegram payment alert settings have been updated.';
+                    $webhookActiveNow = $prevWebhookActive;
+
+                    if ($wantWebhook || ($prevTwoWay && $tgToken !== '')) {
+                        require_once __DIR__ . '/pp-telegram-bot.php';
+                        $whRes = ppTelegramSyncWebhook($activeBrandId, $site_url, $wantWebhook, $tgToken);
+                        if ($wantWebhook) {
+                            if (!empty($whRes['ok'])) {
+                                $webhookActiveNow = true;
+                                $saveMsg = 'Telegram settings saved & 2-Way Bot Webhook registered!';
+                            } else {
+                                $webhookActiveNow = false;
+                                $saveMsg = 'Settings saved, but 2-Way Webhook could not register: ' . ($whRes['error'] ?? 'Unknown error');
+                            }
+                        } else {
+                            $webhookActiveNow = false;
+                        }
+                    } else {
+                        set_env('telegram_webhook_active', '0', $activeBrandId);
+                        $webhookActiveNow = false;
+                    }
+
+                    echo json_encode(['status' => 'true', 'title' => 'Settings Saved', 'message' => $saveMsg, 'webhook_active' => $webhookActiveNow, 'csrf_token' => $new_csrf_token]);
+                }else{
+                    echo json_encode(['status' => 'false', 'title' => 'Request Failed', 'message' => 'Invalid request', 'csrf_token' => $new_csrf_token]);
+                }
+            }
+
+            if($action == "brand-telegram-test"){
+                if($global_user_login == true){
+                    $tgPerms = json_decode($global_response_permission['response'][0]['permission'] ?? '{}', true);
+                    $tgRole = $global_user_response['response'][0]['role'] ?? 'staff';
+                    if (!canAccessPage($tgPerms, 'brand_settings', $tgRole) || !hasPermission($tgPerms, 'brand_settings', 'edit', $tgRole)) {
+                        echo json_encode(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to test Telegram alerts.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    $activeBrandId = (string) ($global_response_brand['response'][0]['brand_id'] ?? '');
+                    $tgToken  = trim((string) ($_POST['telegram_bot_token'] ?? ''));
+                    $tgChatId = trim((string) ($_POST['telegram_chat_id'] ?? ''));
+                    $res = ppSendTelegramAlert(
+                        $activeBrandId,
+                        'Test Payment Alert',
+                        '100.00 BDT | bKash Personal | Test Connection',
+                        'test',
+                        ['status' => 'enabled', 'bot_token' => $tgToken, 'chat_id' => $tgChatId]
+                    );
+                    if (!empty($res['ok'])) {
+                        echo json_encode(['status' => 'true', 'title' => 'Test Alert Sent', 'message' => 'Test notification delivered to your Telegram chat.', 'csrf_token' => $new_csrf_token]);
+                    } else {
+                        echo json_encode(['status' => 'false', 'title' => 'Delivery Failed', 'message' => (string) ($res['error'] ?? 'Could not deliver message to Telegram.'), 'csrf_token' => $new_csrf_token]);
+                    }
+                }else{
+                    echo json_encode(['status' => 'false', 'title' => 'Request Failed', 'message' => 'Invalid request', 'csrf_token' => $new_csrf_token]);
+                }
+            }
+
             if($action == "device-list"){
                 if($global_user_login == true){
                     if (!canAccessPage(json_decode($global_response_permission['response'][0]['permission'], true), 'device', $global_user_response['response'][0]['role'])) {
