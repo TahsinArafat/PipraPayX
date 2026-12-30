@@ -621,17 +621,29 @@ function reconcilePendingTransactions(): array
                 $brand = $response_brand['response'][0];
 
                 if (verifyPaymentTolerance((string)$row['local_net_amount'], (string)$sms['amount'], (string)$brand['payment_tolerance'])) {
-                    // Mark SMS as used
-                    updateData($db_prefix.'sms_data', ['status', 'updated_date'], ['used', getCurrentDatetime('Y-m-d H:i:s')], 'id = "'.(int)$sms['id'].'"');
-
-                    // Mark transaction as completed and ensure sender and sender_type are set
-                    $updateCols = ['status', 'sender', 'trx_id', 'updated_date'];
-                    $updateVals = ['completed', $sms['number'], $trx_id, getCurrentDatetime('Y-m-d H:i:s')];
-                    if (!empty($sms['type']) && (empty($row['sender_type']) || $row['sender_type'] === '--')) {
-                        $updateCols[] = 'sender_type';
-                        $updateVals[] = $sms['type'];
+                    // Settle atomically: lock the row, claim the provider
+                    // reference, consume the SMS and complete the payment in one
+                    // transaction. Two cron runs, or a manual verify racing the
+                    // sweep, could previously both pass the reads above and
+                    // credit the same SMS twice.
+                    $settlementGateway = ppSettlementGateway(connectDatabase(), $db_prefix, (string)$row['gateway_id'], (string)$row['brand_id']);
+                    if (!$settlementGateway) {
+                        continue;
                     }
-                    updateData($db_prefix.'transaction', $updateCols, $updateVals, 'id = "'.(int)$row['id'].'"');
+
+                    $settleChanges = [
+                        'status'       => 'completed',
+                        'sender'       => $sms['number'],
+                        'trx_id'       => $trx_id,
+                        'updated_date' => getCurrentDatetime('Y-m-d H:i:s'),
+                    ];
+                    if (!empty($sms['type']) && (empty($row['sender_type']) || $row['sender_type'] === '--')) {
+                        $settleChanges['sender_type'] = $sms['type'];
+                    }
+
+                    if (!ppCommitPayment($row, $settlementGateway, $settleChanges, ['pending'], $sms)) {
+                        continue;
+                    }
 
                     // Build notification payload
                     $metadata = json_decode((string)$row['metadata'], true) ?: [];

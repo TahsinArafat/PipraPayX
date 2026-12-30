@@ -6951,12 +6951,93 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
 
                                     if($actionID == "approved"){
                                         if (hasPermission(json_decode($global_response_permission['response'][0]['permission'], true), 'transaction', 'approve', $global_user_response['response'][0]['role'])) {
-                                            $columns = ['status', 'updated_date'];
-                                            $values = ['completed', getCurrentDatetime('Y-m-d H:i:s')];
+                                            $approveRow = $response_brand['response'][0];
 
-                                            $condition = "ref = '".$itemID."'";
+                                            // Only an unsettled payment may be approved. The
+                                            // bare update would also flip an already completed
+                                            // or refunded row and re-fire every downstream hook.
+                                            if (!in_array($approveRow['status'], ['pending', 'expired', 'initiated'], true)) {
+                                                $failed[] = [
+                                                    'ref' => $itemID,
+                                                    'message' => 'Only pending or expired payments can be approved.'
+                                                ];
+                                                continue;
+                                            }
 
-                                            updateData($db_prefix.'transaction', $columns, $values, $condition);
+                                            $approveGateway = ppSettlementGateway(connectDatabase(), $db_prefix, (string) $approveRow['gateway_id'], (string) $approveRow['brand_id']);
+                                            $approveTrxId = trim((string) ($approveRow['trx_id'] ?? ''));
+
+                                            if ($approveGateway && $approveTrxId !== '' && $approveTrxId !== '--') {
+                                                // Matching SMS evidence, if any, is consumed in the
+                                                // same transaction as the completion.
+                                                $approveSms = null;
+                                                if (trim((string) ($approveRow['sender_key'] ?? '')) !== '' && trim((string) ($approveRow['sender_key'] ?? '')) !== '--') {
+                                                    $smsQuery = connectDatabase()->prepare("SELECT * FROM `{$db_prefix}sms_data`
+                                                        WHERE brand_id = ? AND sender_key = ? AND trx_id = ? AND status = 'approved' ORDER BY id DESC LIMIT 2");
+                                                    $smsQuery->execute([$approveRow['brand_id'], $approveRow['sender_key'], $approveTrxId]);
+                                                    $smsRows = $smsQuery->fetchAll(PDO::FETCH_ASSOC);
+                                                    $approveSms = count($smsRows) === 1 ? $smsRows[0] : null;
+
+                                                    if ($approveSms === null) {
+                                                        $failed[] = [
+                                                            'ref' => $itemID,
+                                                            'message' => 'No unique approved SMS evidence found for this payment.'
+                                                        ];
+                                                        continue;
+                                                    }
+                                                }
+
+                                                $approveChanges = [
+                                                    'status'       => 'completed',
+                                                    'trx_id'       => $approveTrxId,
+                                                    'updated_date' => getCurrentDatetime('Y-m-d H:i:s'),
+                                                ];
+                                                if ($approveSms !== null) {
+                                                    $approveChanges['sender'] = (string) $approveSms['number'];
+                                                }
+
+                                                if (!ppCommitPayment($approveRow, $approveGateway, $approveChanges, ['pending', 'expired'], $approveSms)) {
+                                                    $failed[] = [
+                                                        'ref' => $itemID,
+                                                        'message' => 'Payment already claimed or unavailable for approval.'
+                                                    ];
+                                                    continue;
+                                                }
+                                            } elseif ($approveGateway && $approveTrxId === '--') {
+                                                // Manual approval without a provider reference:
+                                                // pending only, never an expired payment.
+                                                $manual = connectDatabase()->prepare("UPDATE `{$db_prefix}transaction` SET status = 'completed', updated_date = ?
+                                                    WHERE id = ? AND brand_id = ? AND status = 'pending'");
+                                                $manual->execute([getCurrentDatetime('Y-m-d H:i:s'), $approveRow['id'], $approveRow['brand_id']]);
+                                                if ($manual->rowCount() !== 1) {
+                                                    $failed[] = [
+                                                        'ref' => $itemID,
+                                                        'message' => 'Payment already claimed or unavailable for approval.'
+                                                    ];
+                                                    continue;
+                                                }
+                                            } else {
+                                                $failed[] = [
+                                                    'ref' => $itemID,
+                                                    'message' => 'Payment cannot be approved without an active gateway.'
+                                                ];
+                                                continue;
+                                            }
+
+                                            if (function_exists('addNotification')) {
+                                                $approvedRow = $response_brand['response'][0];
+                                                $approveGatewayInfo = json_decode(getData($db_prefix.'gateways', 'WHERE brand_id = "' . escape_string((string) ($approvedRow['brand_id'] ?? '')) . '" AND gateway_id = "' . escape_string((string) $approvedRow['gateway_id']) . '"'), true);
+                                                $approveGatewayName = $approveGatewayInfo['response'][0]['display'] ?? ($approveGatewayInfo['response'][0]['name'] ?? 'Payment');
+                                                $approveIdentifier = ($approvedRow['sender'] !== '--') ? $approvedRow['sender'] : (($approvedRow['trx_id'] !== '--') ? $approvedRow['trx_id'] : '');
+                                                addNotification(
+                                                    "Payment Successful",
+                                                    money_round($approvedRow['local_net_amount']) . " " . $approvedRow['local_currency'] . " | " . $approveGatewayName . ($approveIdentifier !== '' ? " | " . $approveIdentifier : ""),
+                                                    "success",
+                                                    ['brand_id' => $approvedRow['brand_id'] ?? '', 'tx_ref' => $approvedRow['ref'] ?? '', 'event_key' => $approvedRow['id'] ?? bin2hex(random_bytes(8))]
+                                                );
+                                            }
+
+                                            $response_brand['response'][0]['status'] = 'completed';
                                         }
                                     }
 
@@ -9394,26 +9475,33 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                                 if($response_Checktransaction['status'] == true){
                                                     echo json_encode(['status' => "false", 'title' => 'Duplicate Transaction ID', 'message' => 'This Transaction ID is already exits. Please provide a different one.']);
                                                 }else{
-                                                    $params = [ ':sender_key' => $gateway_info['sender_key'], ':type' => $gateway_info['sender_type'], ':trx_id' => $trxid, ':status' => 'approved' ];
+                                                    $params = [ ':sender_key' => $gateway_info['sender_key'], ':type' => $gateway_info['sender_type'], ':trx_id' => $trxid, ':status' => 'approved', ':brand_id' => $response_transaction['response'][0]['brand_id'] ];
 
-                                                    $response_pending_SMSTransaction = json_decode(getData($db_prefix.'sms_data','WHERE sender_key = :sender_key AND type = :type AND trx_id = :trx_id AND status = :status', '* FROM', $params), true);
+                                                    $response_pending_SMSTransaction = json_decode(getData($db_prefix.'sms_data','WHERE sender_key = :sender_key AND type = :type AND trx_id = :trx_id AND status = :status AND brand_id = :brand_id', '* FROM', $params), true);
                                                     if($response_pending_SMSTransaction['status'] == true){
 
                                                         $response_brand = json_decode(getData($db_prefix.'brands',' WHERE brand_id ="'.$response_transaction['response'][0]['brand_id'].'"'),true);
                                                         if($response_brand['status'] == true){
 
                                                             if (verifyPaymentTolerance($convertedAmount, $response_pending_SMSTransaction['response'][0]['amount'], $response_brand['response'][0]['payment_tolerance'])) {
-                                                                $columns = ['status', 'updated_date'];
-                                                                $values = ['used', getCurrentDatetime('Y-m-d H:i:s')];
-                                                                $condition = 'id ="'.$response_pending_SMSTransaction['response'][0]['id'].'"';
-
-                                                                updateData($db_prefix.'sms_data', $columns, $values, $condition);
-
-                                                                $columns = ['processing_fee', 'discount_amount', 'local_net_amount', 'local_currency', 'gateway_id', 'sender_key', 'sender_type', 'status', 'sender', 'trx_id', 'updated_date'];
-                                                                $values = [money_sanitize($totalProcessingFee), money_sanitize($totalDiscount), money_sanitize($convertedAmount), $response_gateway['response'][0]['currency'], $gateway_id, $gateway_info['sender_key'], $gateway_info['sender_type'] ?? '', 'completed', $response_pending_SMSTransaction['response'][0]['number'], $trxid, getCurrentDatetime('Y-m-d H:i:s')];
-                                                                $condition = 'id ="'.$response_transaction['response'][0]['id'].'"';
-
-                                                                updateData($db_prefix.'transaction', $columns, $values, $condition);
+                                                                $settlementGateway = ppSettlementGateway(connectDatabase(), $db_prefix, (string) $gateway_id, (string) $response_transaction['response'][0]['brand_id']);
+                                                                $settlementSms = $response_pending_SMSTransaction['response'][0];
+                                                                if (!$settlementGateway || !ppCommitPayment($response_transaction['response'][0], $settlementGateway, [
+                                                                    'processing_fee'   => money_sanitize($totalProcessingFee),
+                                                                    'discount_amount'  => money_sanitize($totalDiscount),
+                                                                    'local_net_amount' => money_sanitize($convertedAmount),
+                                                                    'local_currency'   => $response_gateway['response'][0]['currency'],
+                                                                    'gateway_id'       => $gateway_id,
+                                                                    'sender_key'       => $gateway_info['sender_key'],
+                                                                    'sender_type'      => $gateway_info['sender_type'] ?? '',
+                                                                    'status'           => 'completed',
+                                                                    'sender'           => $settlementSms['number'],
+                                                                    'trx_id'           => $trxid,
+                                                                    'updated_date'     => getCurrentDatetime('Y-m-d H:i:s'),
+                                                                ], ['initiated'], $settlementSms)) {
+                                                                    echo json_encode(['status' => "false", 'title' => 'Settlement Failed', 'message' => 'This Transaction ID could not be settled. It may have been claimed already.']);
+                                                                    exit();
+                                                                }
 
                                                                 $params = [ ':ref' => $transaction_id, ':status' => 'completed' ];
 
@@ -9507,12 +9595,26 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                                           if($mobile_number == ""){
                                                               echo json_encode(['status' => "false", 'title' => 'Transaction Not Matched', 'message' => 'The Transaction ID you entered could not be verified. Please try again after some time, or enter your phone number and submit for manual approval.', 'visible_number' => "true"]);
                                                           }else{
-                                                                $columns = ['processing_fee', 'discount_amount', 'local_net_amount', 'local_currency', 'gateway_id', 'sender_key', 'sender_type', 'status', 'sender', 'trx_id', 'updated_date'];
-                                                                $values = [money_sanitize($totalProcessingFee), money_sanitize($totalDiscount), money_sanitize($convertedAmount), $response_gateway['response'][0]['currency'], $gateway_id, $gateway_info['sender_key'], $gateway_info['sender_type'] ?? '', 'pending', $mobile_number, $trxid, getCurrentDatetime('Y-m-d H:i:s')];
-                                                                $condition = 'id ="'.$response_transaction['response'][0]['id'].'"';
+                                                                $pendingResult = ppMarkPaymentPending($response_transaction['response'][0], [
+                                                                    'processing_fee'   => money_sanitize($totalProcessingFee),
+                                                                    'discount_amount'  => money_sanitize($totalDiscount),
+                                                                    'local_net_amount' => money_sanitize($convertedAmount),
+                                                                    'local_currency'   => $response_gateway['response'][0]['currency'],
+                                                                    'gateway_id'       => $gateway_id,
+                                                                    'sender_key'       => $gateway_info['sender_key'],
+                                                                    'sender_type'      => $gateway_info['sender_type'] ?? '',
+                                                                    'sender'           => $mobile_number,
+                                                                    'trx_id'           => $trxid,
+                                                                    'updated_date'     => getCurrentDatetime('Y-m-d H:i:s'),
+                                                                ]);
 
-                                                                updateData($db_prefix.'transaction', $columns, $values, $condition);
-                                                                echo json_encode([ 'status' => "true", 'title' => 'Transaction Submitted', 'message' => 'Your Transaction ID has been successfully submitted' ]);
+                                                                if ($pendingResult === 'duplicate') {
+                                                                    echo json_encode(['status' => "false", 'title' => 'Duplicate Transaction ID', 'message' => 'This Transaction ID is already in use. Please provide a different one.']);
+                                                                } elseif ($pendingResult !== 'ok') {
+                                                                    echo json_encode(['status' => "false", 'title' => 'Payment Could Not Be Updated', 'message' => 'This payment is no longer open for manual verification.']);
+                                                                } else {
+                                                                    echo json_encode([ 'status' => "true", 'title' => 'Transaction Submitted', 'message' => 'Your Transaction ID has been successfully submitted' ]);
+                                                                }
                                                           }
                                                        }else{
                                                            echo json_encode(['status' => "false", 'title' => 'Transaction Not Found', 'message' => 'The Transaction ID you entered could not be verified. Please check the ID and try again after some time.']);
@@ -9569,11 +9671,24 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                                     }else{
                                                         $response_brand = json_decode(getData($db_prefix.'brands',' WHERE brand_id ="'.$response_transaction['response'][0]['brand_id'].'"'),true);
                                                         if($response_brand['status'] == true){
-                                                            $columns = ['processing_fee', 'discount_amount', 'local_net_amount', 'local_currency', 'gateway_id', 'status', 'trx_id', 'updated_date'];
-                                                            $values = [money_sanitize($totalProcessingFee), money_sanitize($totalDiscount), money_sanitize($convertedAmount), $response_gateway['response'][0]['currency'], $gateway_id, 'pending', $trxid, getCurrentDatetime('Y-m-d H:i:s')];
-                                                            $condition = 'id ="'.$response_transaction['response'][0]['id'].'"';
+                                                            $pendingResult = ppMarkPaymentPending($response_transaction['response'][0], [
+                                                                'processing_fee'   => money_sanitize($totalProcessingFee),
+                                                                'discount_amount'  => money_sanitize($totalDiscount),
+                                                                'local_net_amount' => money_sanitize($convertedAmount),
+                                                                'local_currency'   => $response_gateway['response'][0]['currency'],
+                                                                'gateway_id'       => $gateway_id,
+                                                                'trx_id'           => $trxid,
+                                                                'updated_date'     => getCurrentDatetime('Y-m-d H:i:s'),
+                                                            ]);
 
-                                                            updateData($db_prefix.'transaction', $columns, $values, $condition);
+                                                            if ($pendingResult === 'duplicate') {
+                                                                echo json_encode(['status' => "false", 'title' => 'Duplicate Transaction ID', 'message' => 'This Transaction ID is already in use. Please provide a different one.']);
+                                                                exit();
+                                                            }
+                                                            if ($pendingResult !== 'ok') {
+                                                                echo json_encode(['status' => "false", 'title' => 'Payment Could Not Be Updated', 'message' => 'This payment is no longer open for manual verification.']);
+                                                                exit();
+                                                            }
 
                                                             $params = [ ':ref' => $transaction_id, ':status' => 'pending' ];
 
@@ -9638,11 +9753,20 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                                                 exit();
                                                             }
 
-                                                            $columns = ['processing_fee', 'discount_amount', 'local_net_amount', 'local_currency', 'gateway_id', 'status', 'trx_slip', 'updated_date'];
-                                                            $values = [money_sanitize($totalProcessingFee), money_sanitize($totalDiscount), money_sanitize($convertedAmount), $response_gateway['response'][0]['currency'], $gateway_id, 'pending', $trx_slip, getCurrentDatetime('Y-m-d H:i:s')];
-                                                            $condition = 'id ="'.$response_transaction['response'][0]['id'].'"';
+                                                            $pendingResult = ppMarkPaymentPending($response_transaction['response'][0], [
+                                                                'processing_fee'   => money_sanitize($totalProcessingFee),
+                                                                'discount_amount'  => money_sanitize($totalDiscount),
+                                                                'local_net_amount' => money_sanitize($convertedAmount),
+                                                                'local_currency'   => $response_gateway['response'][0]['currency'],
+                                                                'gateway_id'       => $gateway_id,
+                                                                'trx_slip'         => $trx_slip,
+                                                                'updated_date'     => getCurrentDatetime('Y-m-d H:i:s'),
+                                                            ]);
 
-                                                            updateData($db_prefix.'transaction', $columns, $values, $condition);
+                                                            if ($pendingResult !== 'ok') {
+                                                                echo json_encode(['status' => "false", 'title' => 'Payment Could Not Be Updated', 'message' => 'This payment is no longer open for manual verification.']);
+                                                                exit();
+                                                            }
 
                                                             $params = [ ':ref' => $transaction_id, ':status' => 'pending' ];
 
