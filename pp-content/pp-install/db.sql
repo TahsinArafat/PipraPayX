@@ -619,6 +619,19 @@ CREATE TABLE `pp_bank_auto_checkout` (
   KEY `gateway_expiry` (`gateway_id`,`expires_at`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_device_details`
+--
+
+CREATE TABLE `pp_device_details` (
+  `device_id` int(11) NOT NULL,
+  `details` text NOT NULL,
+  `updated_at` datetime NOT NULL,
+  PRIMARY KEY (`device_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 --
 -- Indexes for dumped tables
 --

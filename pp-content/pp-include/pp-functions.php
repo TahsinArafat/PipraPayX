@@ -14,6 +14,7 @@ $pp_functions_loaded = true;
 
 require_once __DIR__ . '/pp-network-policy.php';
 require_once __DIR__ . '/pp-api-monitor.php';
+require_once __DIR__ . '/pp-device-info.php';
 
 function isSecureRequest()
 {

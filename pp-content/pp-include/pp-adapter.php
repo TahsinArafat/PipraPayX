@@ -5543,6 +5543,7 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                 "name"   => $row['name'],
                                 "model"   => $row['model'],
                                 "android_level"   => $row['android_level'],
+                                "device_info"   => function_exists('ppGetDeviceInfo') ? ppGetDeviceInfo($row) : [],
                                 "status"   => $row['status'],
                                 "created_date"     => convertUTCtoUserTZ($row['created_date'], ($global_response_brand['response'][0]['timezone'] === '--' || $global_response_brand['response'][0]['timezone'] === '') ? 'Asia/Dhaka' : $global_response_brand['response'][0]['timezone'], "M d, Y h:i A"),
                                 "updated_date"     => convertUTCtoUserTZ($row['updated_date'], ($global_response_brand['response'][0]['timezone'] === '--' || $global_response_brand['response'][0]['timezone'] === '') ? 'Asia/Dhaka' : $global_response_brand['response'][0]['timezone'], "M d, Y h:i A"),
@@ -9669,6 +9670,12 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                             $condition = "id = '".$response['response'][0]['id']."'";
 
                             updateData($db_prefix.'device', $columns, $values, $condition);
+
+                            // Store the richer hardware/OS details the companion app
+                            // sends alongside the basic fields above.
+                            if (function_exists('ppSaveDeviceInfo')) {
+                                ppSaveDeviceInfo($response['response'][0], $_POST['device_info'] ?? null);
+                            }
 
                             echo json_encode(['status' => "true", 'token' => $otp_new]);
                         }else{

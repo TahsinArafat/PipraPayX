@@ -327,5 +327,23 @@
                     }
                 },
             ],
+            [
+                'id' => '2026_12_30_device_details',
+                'run' => static function (PDO $pdo, string $prefix): void {
+                    // Indexed by pp_device.id. Holds the richer hardware/OS details
+                    // the companion app sends, kept separate from the basic
+                    // model/android_level columns.
+                    $table = $prefix . 'device_details';
+
+                    if (!ppMigrationTableExists($pdo, $table)) {
+                        $pdo->exec("CREATE TABLE `{$table}` (
+                            `device_id` int(11) NOT NULL,
+                            `details` text NOT NULL,
+                            `updated_at` datetime NOT NULL,
+                            PRIMARY KEY (`device_id`)
+                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+                    }
+                },
+            ],
         ];
     }
