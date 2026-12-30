@@ -632,6 +632,18 @@ CREATE TABLE `pp_device_details` (
   PRIMARY KEY (`device_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_security_requests`
+--
+
+CREATE TABLE `pp_security_requests` (
+  `scope` varchar(24) CHARACTER SET ascii NOT NULL,
+  `request_key` char(64) CHARACTER SET ascii NOT NULL,
+  `request_hash` char(64) CHARACTER SET ascii NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 --
 -- Indexes for dumped tables
 --
@@ -879,6 +891,12 @@ ALTER TABLE `pp_system_logs`
 --
 ALTER TABLE `pp_update_logs`
   ADD PRIMARY KEY (`id`);
+
+--
+-- Indexes for table `pp_security_requests`
+--
+ALTER TABLE `pp_security_requests`
+  ADD PRIMARY KEY (`scope`,`request_key`);
 
 --
 -- AUTO_INCREMENT for dumped tables

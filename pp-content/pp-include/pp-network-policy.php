@@ -150,3 +150,113 @@
 
         return $options;
     }
+
+    /**
+     * Move the invoice a transaction belongs to into the status that matches
+     * the payment, then fire the status hook so the merchant hears about it.
+     * Runs from the settlement paths; a gateway-settled payment never reaches
+     * the manual invoice handlers, so without this the invoice stays unpaid.
+     */
+    function ppSyncInvoicePayment(array $transaction): bool
+    {
+        global $db_prefix;
+
+        if (($transaction['source'] ?? '') !== 'invoice') {
+            return false;
+        }
+
+        $metadata = json_decode((string) ($transaction['metadata'] ?? ''), true);
+        $invoiceRef = trim((string) ($metadata['invoice_id'] ?? ''));
+
+        if ($invoiceRef === '') {
+            return false;
+        }
+
+        $params = [':ref' => $invoiceRef, ':brand_id' => $transaction['brand_id']];
+        $responseInvoice = json_decode(getData($db_prefix . 'invoice', 'WHERE ref = :ref AND brand_id = :brand_id', '* FROM', $params), true);
+
+        if (empty($responseInvoice['status']) || empty($responseInvoice['response'][0])) {
+            return false;
+        }
+
+        $nextStatus = match ($transaction['status']) {
+            'completed' => 'paid',
+            'refunded' => 'refunded',
+            default => null,
+        };
+
+        if ($nextStatus === null) {
+            return true;
+        }
+
+        // A refunded invoice must never move back to paid, and re-running a
+        // completed payment must not re-fire the hook for an already-paid one.
+        $invoiceStatus = connectDatabase()->prepare("UPDATE `{$db_prefix}invoice`
+            SET gateway_id = ?, status = ?, updated_date = ?
+            WHERE id = ? AND status <> ? AND (status <> 'refunded' OR ? <> 'paid')");
+
+        try {
+            $invoiceStatus->execute([
+                $transaction['gateway_id'],
+                $nextStatus,
+                getCurrentDatetime('Y-m-d H:i:s'),
+                $responseInvoice['response'][0]['id'],
+                $nextStatus,
+                $nextStatus,
+            ]);
+        } catch (PDOException $error) {
+            error_log('Invoice status update failed.');
+            return false;
+        }
+
+        if ($invoiceStatus->rowCount() === 0) {
+            return true;
+        }
+
+        $responseInvoice = json_decode(getData($db_prefix . 'invoice', 'WHERE ref = :ref AND brand_id = :brand_id', '* FROM', $params), true);
+        $brandId = $responseInvoice['response'][0]['brand_id'];
+        $responseBrand = json_decode(getData($db_prefix . 'brands', 'WHERE brand_id = :brand_id', '* FROM', [':brand_id' => $brandId]), true);
+        $timezone = ($responseBrand['response'][0]['timezone'] ?? '') === '--' || empty($responseBrand['response'][0]['timezone'])
+            ? 'Asia/Dhaka'
+            : $responseBrand['response'][0]['timezone'];
+
+        $items = json_decode(getData($db_prefix . 'invoice_items', 'WHERE brand_id = "' . escape_string((string) $brandId) . '" AND invoice_id = "' . escape_string((string) $responseInvoice['response'][0]['ref']) . '"'), true);
+        $invoiceItems = [];
+
+        foreach (($items['response'] ?? []) as $rowItem) {
+            $invoiceItems[] = [
+                'description' => $rowItem['description'],
+                'amount' => money_round($rowItem['amount']),
+                'quantity' => money_round($rowItem['quantity']),
+                'discount' => money_round($rowItem['discount']),
+                'vat' => money_round($rowItem['vat']),
+            ];
+        }
+
+        $allInvoices = [
+            'customer_info' => $responseInvoice['response'][0]['customer_info'],
+            'invoice_info' => [
+                'invoice_id' => $responseInvoice['response'][0]['ref'],
+                'brand_id' => $brandId,
+                'currency' => $responseInvoice['response'][0]['currency'],
+                'due_date' => $responseInvoice['response'][0]['due_date'],
+                'shipping' => money_round($responseInvoice['response'][0]['shipping']),
+                'status' => $responseInvoice['response'][0]['status'],
+                'note' => $responseInvoice['response'][0]['note'],
+                'private_note' => $responseInvoice['response'][0]['private_note'],
+                'created_date' => convertUTCtoUserTZ($responseInvoice['response'][0]['created_date'], $timezone, 'M d, Y h:i A'),
+                'updated_date' => convertUTCtoUserTZ(getCurrentDatetime('Y-m-d H:i:s'), $timezone, 'M d, Y h:i A'),
+            ],
+            'invoice_items' => $invoiceItems,
+        ];
+
+        if (!empty($allInvoices) && function_exists('do_action')) {
+            try {
+                do_action('invoices.updated.status', $allInvoices);
+            } catch (Throwable $error) {
+                error_log('Invoice status hook failed.');
+            }
+        }
+
+        return true;
+    }

@@ -345,5 +345,22 @@
                     }
                 },
             ],
+            [
+                'id' => '2026_12_30_security_requests',
+                'run' => static function (PDO $pdo, string $prefix): void {
+                    // Idempotency ledger used by the settlement layer (one claim
+                    // per provider reference) and by refund/device-token claims.
+                    $table = $prefix . 'security_requests';
+
+                    if (!ppMigrationTableExists($pdo, $table)) {
+                        $pdo->exec("CREATE TABLE `{$table}` (
+                            `scope` varchar(24) CHARACTER SET ascii NOT NULL,
+                            `request_key` char(64) CHARACTER SET ascii NOT NULL,
+                            `request_hash` char(64) CHARACTER SET ascii NOT NULL,
+                            PRIMARY KEY (`scope`,`request_key`)
+                        ) ENGINE=InnoDB");
+                    }
+                },
+            ],
         ];
     }
