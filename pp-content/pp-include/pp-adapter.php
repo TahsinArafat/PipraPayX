@@ -9265,6 +9265,102 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
 
 
 
+            if ($action == "system-update-progress") {
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] ?? '') === 'admin') {
+                    while (ob_get_level() > 0) ob_end_clean();
+                    header('Content-Type: application/json');
+                    if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+                    require_once __DIR__ . '/class-updater.php';
+                    echo json_encode(PipraPayUpdater::readProgress());
+                    exit;
+                } else {
+                    header('Content-Type: application/json');
+                    echo json_encode(['active' => false, 'percent' => 0, 'stage' => 'idle']);
+                    exit;
+                }
+            }
+
+            if ($action == "process-system-update") {
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] ?? '') === 'admin') {
+                    while (ob_get_level() > 0) ob_end_clean();
+                    header('Content-Type: application/json');
+                    @set_time_limit(300);
+                    @ignore_user_abort(true);
+                    if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+
+                    if (!empty($pp_demo_mode)) {
+                        echo json_encode(['status' => 'error', 'message' => 'This feature is disabled in the demo version.']);
+                        exit;
+                    }
+
+                    // Smooth bridge for v1.3.x 4-step updater: Step 3 already installed v2.0.0 files,
+                    // so Step 4 (which sends target_version) only needs to clean up & return success.
+                    $legacyStep = (string)($_POST['step'] ?? '');
+                    $legacyTarget = trim((string)($_POST['target_version'] ?? ''));
+                    if ($legacyStep === '4' && $legacyTarget !== '') {
+                        try {
+                            $tmpRoot = realpath(__DIR__ . '/../tmp');
+                            if ($tmpRoot) {
+                                foreach (glob($tmpRoot . '/update_*') ?: [] as $d) {
+                                    if (is_dir($d)) deleteFolder($d); elseif (is_file($d)) @unlink($d);
+                                }
+                                @unlink($tmpRoot . '/update.lock');
+                                @unlink($tmpRoot . '/update.zip');
+                            }
+                            $pdo = connectDatabase();
+                            if ($pdo) {
+                                $pdo->prepare("INSERT INTO `{$db_prefix}update_logs` (`version`, `status`, `log`, `created_at`) VALUES (?, 'Success', 'Upgraded smoothly from v1.x to v2.0.0.', ?)")->execute([$legacyTarget, getCurrentDatetime('Y-m-d H:i:s')]);
+                            }
+                        } catch (\Throwable $e) {}
+                        echo json_encode(['status' => 'success', 'version' => $legacyTarget]);
+                        exit;
+                    }
+
+                    require_once __DIR__ . '/class-updater.php';
+                    $userRow = $global_user_response['response'][0] ?? [];
+                    $permData = json_decode($global_response_permission['response'][0]['permission'] ?? '{}', true) ?: [];
+                    $res = ppRunSystemUpdate($userRow, $permData);
+                    if (($res['status'] ?? '') === 'success') {
+                        @file_put_contents(PipraPayUpdater::progressFile(), json_encode([
+                            'active' => false,
+                            'percent' => 100,
+                            'stage' => 'done',
+                            'label' => 'Update installed!',
+                            'detail' => 'System updated to v' . ($res['version'] ?? ''),
+                            'ts' => time(),
+                        ]), LOCK_EX);
+                    }
+                    echo json_encode($res);
+                    exit;
+                } else {
+                    echo json_encode(['status' => 'error', 'message' => 'Unauthorized']);
+                    exit;
+                }
+            }
+
+            if ($action == "toggle-auto-update") {
+                header('Content-Type: application/json');
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] ?? '') === 'admin') {
+                    $permData = json_decode($global_response_permission['response'][0]['permission'] ?? '{}', true) ?: [];
+                    if (!canAccessPage($permData, 'system_settings', 'admin') || !hasPermission($permData, 'system_settings', 'manage_update', 'admin')) {
+                        echo json_encode(['status' => 'false', 'message' => 'Access denied.']);
+                        exit;
+                    }
+                    $enabled = (($_POST['enabled'] ?? '') === '1' || ($_POST['enabled'] ?? '') === 'true' || ($_POST['enabled'] ?? '') === 'enabled');
+                    set_env('auto_update_enabled', $enabled ? 'enabled' : 'disabled', 'both');
+                    echo json_encode([
+                        'status' => 'true',
+                        'enabled' => $enabled,
+                        'csrf_token' => $new_csrf_token,
+                        'message' => $enabled ? 'Smart Auto-Update enabled. Updates will install only when checkout is idle.' : 'Smart Auto-Update disabled. Manual 1-click updates only.'
+                    ]);
+                    exit;
+                } else {
+                    echo json_encode(['status' => 'false', 'message' => 'Unauthorized']);
+                    exit;
+                }
+            }
+
         }
 
         exit();
@@ -9349,6 +9445,11 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                         $values = [$invoiceRow['brand_id'], 'invoice', $payment_id, '{ "name": "'.$customer_name.'", "email": "'.$customer_email.'", "mobile": "'.$customer_mobile.'" }', money_sanitize($amount), $currency, $source_info, $metadata, $return_url, $webhook_url, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                         insertData($db_prefix.'transaction', $columns, $values);
+
+                        if (function_exists('addNotification')) {
+                            $cleanAmount = floatval($amount);
+                            addNotification("New Payment Initiated", "$cleanAmount $currency | New Order | $payment_id", "info", ['brand_id' => $invoiceRow['brand_id'] ?? '', 'event_key' => $payment_id]);
+                        }
 
                         echo json_encode(['status' => "true", 'redirect' => $site_url.$path_payment.'/'.$payment_id]);
                     }else{
@@ -9475,6 +9576,11 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
 
                         insertData($db_prefix.'transaction', $columns, $values);
 
+                        if (function_exists('addNotification')) {
+                            $cleanAmount = floatval($paymentRow['amount']);
+                            addNotification("New Payment Initiated", "$cleanAmount $currency | New Order | $payment_id", "info", ['brand_id' => $paymentRow['brand_id'] ?? '', 'event_key' => $payment_id]);
+                        }
+
                         echo json_encode(['status' => "true", 'redirect' => $site_url.$path_payment.'/'.$payment_id]);
                     }else{
                         echo json_encode(['status' => "false", 'title' => 'Invalid Payment Link ID', 'message' => 'Please fill in all required fields before proceeding.']);
@@ -9509,6 +9615,11 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                         $values = [$brandRow['brand_id'], 'payment-link-default', $payment_id, '{ "name": "'.$customer_name.'", "email": "'.$customer_email.'", "mobile": "'.$customer_mobile.'" }', money_sanitize($amount), $currency, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                         insertData($db_prefix.'transaction', $columns, $values);
+
+                        if (function_exists('addNotification')) {
+                            $cleanAmount = floatval($amount);
+                            addNotification("New Payment Initiated", "$cleanAmount $currency | New Order | $payment_id", "info", ['brand_id' => $brandRow['brand_id'] ?? '', 'event_key' => $payment_id]);
+                        }
 
                         echo json_encode(['status' => "true", 'redirect' => $site_url.$path_payment.'/'.$payment_id]);
                     }else{
@@ -10302,8 +10413,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                     $status = 'error';
                                     $reason = 'Invalid or unknown message. Code 101';
 
-                                    $columns = ['source', 'device_id', 'sender', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                    $values = ['app', $device_id, $sender, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
+                                    $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
+                                    $values = ['app', $device_id, $sender, $sender_key, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                                     insertData($db_prefix.'sms_data', $columns, $values);
 
@@ -10323,12 +10434,17 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                     $transaction_id = escape_string($result['trxid'] ?? '');
                                     $datetime = escape_string($result['datetime'] ?? '');
 
+                                    if ($sender_key === 'rocket' && $type === 'Bank') {
+                                        $sender_key = 'dbbl_bank';
+                                        $balance_verify = 'false';
+                                    }
+
                                     if($type == "" || $amount == "" || $phone_number == "" || $transaction_id == ""){
                                         $status = 'error';
                                         $reason = 'Invalid or unknown message. Code 102';
 
-                                        $columns = ['source', 'device_id', 'sender', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                        $values = ['app', $device_id, $sender, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
+                                        $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
+                                        $values = ['app', $device_id, $sender, $sender_key, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                                         insertData($db_prefix.'sms_data', $columns, $values);
 
@@ -10343,166 +10459,39 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                         exit();
                                     }
 
-                                    $params = [ ':sender_key' => $sender_key, ':trx_id' => $transaction_id ];
-
-                                    $responseSmsData = json_decode(getData($db_prefix.'sms_data','WHERE sender_key = :sender_key AND trx_id = :trx_id', '* FROM', $params),true);
-                                    if($responseSmsData['status'] == false){
-                                        if($balance_verify == "false"){
-                                            $status = 'approved';
-                                            $reason = '--';
-
-                                            $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                            $values = ['app', $device_id, $sender, $sender_key, $simslot, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                            insertData($db_prefix.'sms_data', $columns, $values);
-
-                                            $columns = ['last_sync'];
-                                            $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                            $condition = "id = '".$response['response'][0]['id']."'";
-
-                                            updateData($db_prefix.'device', $columns, $values, $condition);
-
-                                            echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
-                                        }else{
-                                            $params = [ ':device_id' => $device_id, ':sender_key' => $sender_key, ':type' => $type ];
-
-                                            $response_balance_verification = json_decode(getData($db_prefix.'balance_verification','WHERE device_id = :device_id AND sender_key = :sender_key AND type = :type', '* FROM', $params),true);
-                                            if($response_balance_verification['status'] == true){
-                                                if($response_balance_verification['response'][0]['status'] == "active"){
-                                                    if($simslot == 1){
-                                                        $bsimslot = 'Sim1';
-                                                    }else{
-                                                        $bsimslot = 'Sim2';
-                                                    }
-
-                                                    $expected_balance = money_add($response_balance_verification['response'][0]['current_balance'], $amount);
-
-                                                    if($expected_balance == $balance){
-                                                        if($response_balance_verification['response'][0]['simslot'] !== "Any"){
-                                                            if($response_balance_verification['response'][0]['simslot'] == $bsimslot){
-                                                                $status = 'approved';
-                                                                $reason = '--';
-
-                                                                $columns = ['current_balance', 'updated_date'];
-                                                                $values = [money_sanitize($expected_balance), getCurrentDatetime('Y-m-d H:i:s')];
-                                                                $condition = "id = '".$response_balance_verification['response'][0]['id']."'";
-
-                                                                updateData($db_prefix.'balance_verification', $columns, $values, $condition);
-                                                            }else{
-                                                                $status = 'awaiting-review';
-                                                                $reason = 'SIM slot and expected slot do not match. Recorded: '.$bsimslot.'; Expected: '.$response_balance_verification['response'][0]['simslot'];
-                                                            }
-                                                        }else{
-                                                            $status = 'approved';
-                                                            $reason = '--';
-
-                                                            $columns = ['current_balance', 'updated_date'];
-                                                            $values = [money_sanitize($expected_balance), getCurrentDatetime('Y-m-d H:i:s')];
-                                                            $condition = "id = '".$response_balance_verification['response'][0]['id']."'";
-
-                                                            updateData($db_prefix.'balance_verification', $columns, $values, $condition);
-                                                        }
-
-                                                        $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                                        $values = ['app', $device_id, $sender, $sender_key, $simslot, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                        insertData($db_prefix.'sms_data', $columns, $values);
-
-                                                        $columns = ['last_sync'];
-                                                        $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                        $condition = "id = '".$response['response'][0]['id']."'";
-
-                                                        updateData($db_prefix.'device', $columns, $values, $condition);
-
-                                                        echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
-                                                    }else{
-                                                        $reasons = [];
-
-                                                        $status = 'awaiting-review';
-                                                        $reasons[] = 'SMS balance and expected balance do not match. Recorded SMS balance: '.money_round($balance).'; Expected balance: '.money_round($expected_balance);
-
-                                                        if($response_balance_verification['response'][0]['simslot'] !== "Any"){
-                                                            if($response_balance_verification['response'][0]['simslot'] == $bsimslot){
-
-                                                            }else{
-                                                                $status = 'awaiting-review';
-                                                                $reasons[] = 'SIM slot and expected slot do not match. Recorded: '.$bsimslot.'; Expected: '.$response_balance_verification['response'][0]['simslot'];
-                                                            }
-                                                        }
-
-                                                        $reason = implode(' | ', $reasons);
-
-                                                        $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                                        $values = ['app', $device_id, $sender, $sender_key, $simslot, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                        insertData($db_prefix.'sms_data', $columns, $values);
-
-                                                        $columns = ['last_sync'];
-                                                        $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                        $condition = "id = '".$response['response'][0]['id']."'";
-
-                                                        updateData($db_prefix.'device', $columns, $values, $condition);
-
-                                                        reconcileByLongestChain($device_id, $sender_key, $type);
-
-                                                        echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
-                                                    }
-                                                }else{
-                                                    $status = 'approved';
-                                                    $reason = '--';
-
-                                                    $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                                    $values = ['app', $device_id, $sender, $sender_key, $simslot, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                    insertData($db_prefix.'sms_data', $columns, $values);
-
-                                                    $columns = ['last_sync'];
-                                                    $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                    $condition = "id = '".$response['response'][0]['id']."'";
-
-                                                    updateData($db_prefix.'device', $columns, $values, $condition);
-
-                                                    echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
-                                                }
-                                            }else{
-                                                $status = 'approved';
-                                                $reason = '--';
-
-                                                $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                                $values = ['app', $device_id, $sender, $sender_key, $simslot, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                insertData($db_prefix.'sms_data', $columns, $values);
-
-                                                $columns = ['last_sync'];
-                                                $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                $condition = "id = '".$response['response'][0]['id']."'";
-
-                                                updateData($db_prefix.'device', $columns, $values, $condition);
-
-                                                echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
-                                            }
-                                        }
-                                    }else{
-                                        $status = 'error';
-                                        $reason = 'Duplicate message. Code 103';
-
-                                        $columns = ['source', 'device_id', 'sender', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                        $values = ['app', $device_id, $sender, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                        insertData($db_prefix.'sms_data', $columns, $values);
-
-                                        $columns = ['last_sync'];
-                                        $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                        $condition = "id = '".$response['response'][0]['id']."'";
-
-                                        updateData($db_prefix.'device', $columns, $values, $condition);
-
+                                    require_once __DIR__ . '/pp-companion-sms.php';
+                                    $now = getCurrentDatetime('Y-m-d H:i:s');
+                                    $smsCreatedDate = $now;
+                                    $reviewReason = $result['review_reason'] ?? null;
+                                    try {
+                                        $saved = ppStoreCompanionReceipt(connectDatabase(), $db_prefix, [
+                                            'source' => 'app',
+                                            'device_id' => $device_id,
+                                            'sender' => $sender,
+                                            'sender_key' => $sender_key,
+                                            'simslot' => $simslot,
+                                            'number' => $phone_number,
+                                            'amount' => money_sanitize($amount),
+                                            'currency' => $currency,
+                                            'trx_id' => $transaction_id,
+                                            'balance' => money_sanitize($balance),
+                                            'type' => $type,
+                                            'status' => $reviewReason ? 'awaiting-review' : 'approved',
+                                            'message' => $message,
+                                            'reason' => $reviewReason ?? '--',
+                                            'created_date' => $smsCreatedDate,
+                                            'updated_date' => $now
+                                        ], $balance_verify !== 'false' && !$reviewReason);
+                                    } catch (Throwable $error) {
+                                        error_log('Companion receipt storage failed.');
+                                        http_response_code(503);
+                                        echo json_encode(['status' => 'false', 'title' => 'SMS Save Failed', 'message' => 'Could not store SMS record. Please retry.']);
+                                        exit;
+                                    }
+                                    updateData($db_prefix.'device', ['last_sync'], [$now], 'id = '.(int) $response['response'][0]['id']);
+                                    if ($saved) {
+                                        echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
+                                    } else {
                                         echo json_encode(['status' => 'false', 'title' => 'Duplicate Transaction', 'message' => 'The provided Transaction ID already exists in our system.']);
                                     }
                                 }

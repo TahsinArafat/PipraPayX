@@ -12,6 +12,7 @@ if (date_default_timezone_get() !== 'UTC') {
 
 $pp_functions_loaded = true;
 
+require_once __DIR__ . '/pp-ensure.php';
 require_once __DIR__ . '/pp-network-policy.php';
 require_once __DIR__ . '/pp-api-monitor.php';
 require_once __DIR__ . '/pp-device-info.php';

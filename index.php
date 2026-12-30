@@ -1717,7 +1717,17 @@
                             exit;
                         }
 
-                        echo json_encode(['status' => 'true', "message" => "Cron run executed."]);
+                        $autoUpdateCronResult = null;
+                        try {
+                            if (get_env('auto_update_enabled', 'both', 'disabled') === 'enabled') {
+                                require_once __DIR__ . '/pp-content/pp-include/class-updater.php';
+                                $autoUpdateCronResult = PipraPayUpdater::runAutoUpdateIfSafe();
+                            }
+                        } catch (Throwable $autoUpdateErr) {
+                            error_log('Cron smart auto-update skipped: ' . $autoUpdateErr->getMessage());
+                        }
+
+                        echo json_encode(['status' => 'true', "message" => "Cron run executed.", 'auto_update' => $autoUpdateCronResult['status'] ?? 'disabled']);
 
                         set_env('last-cron-invocation', getCurrentDatetime('Y-m-d H:i:s'));
 
