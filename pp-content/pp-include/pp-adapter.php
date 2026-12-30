@@ -5648,6 +5648,7 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                 "model"   => $row['model'],
                                 "android_level"   => $row['android_level'],
                                 "device_info"   => function_exists('ppGetDeviceInfo') ? ppGetDeviceInfo($row) : [],
+                                "can_review_payments" => ppDeviceCanReviewPayments((string) $row['device_id']),
                                 "status"   => $row['status'],
                                 "created_date"     => convertUTCtoUserTZ($row['created_date'], ($global_response_brand['response'][0]['timezone'] === '--' || $global_response_brand['response'][0]['timezone'] === '') ? 'Asia/Dhaka' : $global_response_brand['response'][0]['timezone'], "M d, Y h:i A"),
                                 "updated_date"     => convertUTCtoUserTZ($row['updated_date'], ($global_response_brand['response'][0]['timezone'] === '--' || $global_response_brand['response'][0]['timezone'] === '') ? 'Asia/Dhaka' : $global_response_brand['response'][0]['timezone'], "M d, Y h:i A"),
@@ -5789,29 +5790,66 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                         exit();
                     }
 
-                    $otp = generateItemID();
-
-                    $response_brand = json_decode(getData($db_prefix.'device','WHERE status = "processing" AND d_id = "'.$pp_admin.'"'),true);
-                    if($response_brand['status'] == true){
-                        $columns = ['otp', 'updated_date'];
-                        $values = [$otp, getCurrentDatetime('Y-m-d H:i:s')];
-                        $condition = "id = '".$response_brand['response'][0]['id']."'";
-
-                        updateData($db_prefix.'device', $columns, $values, $condition);
-
+                    try {
+                        $otp = ppCreateCompanionPairing(connectDatabase(), $db_prefix, (string) $pp_admin,
+                            (string) ($global_response_brand['response'][0]['brand_id'] ?? ''));
                         echo json_encode(['status' => 'true', 'otp' => $otp, 'csrf_token' => $new_csrf_token]);
-                    }else{
-                        $device_id = generateItemID();
-
-                        $columns = ['d_id', 'device_id', 'otp', 'created_date', 'updated_date'];
-                        $values = [$pp_admin, $device_id, $otp, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                        insertData($db_prefix.'device', $columns, $values);
-
-                        echo json_encode(['status' => 'true', 'otp' => $otp, 'csrf_token' => $new_csrf_token]);
+                    } catch (Throwable $error) {
+                        error_log('Could not create companion pairing code.');
+                        echo json_encode(['status' => 'false', 'title' => 'Pairing unavailable',
+                            'message' => 'Could not generate a pairing code. Try again.', 'csrf_token' => $new_csrf_token]);
                     }
                 }else{
                     echo json_encode(['status' => 'false', 'title' => 'Request Failed', 'message' => 'Invalid request' , 'csrf_token' => $new_csrf_token]);
+                }
+            }
+
+            if($action == "toggle-device-payment-review"){
+                if($global_user_login == true){
+                    $permArr = json_decode($global_response_permission['response'][0]['permission'], true);
+                    $roleStr = $global_user_response['response'][0]['role'];
+                    if (!canAccessPage($permArr, 'device', $roleStr) || !hasPermission($permArr, 'device', 'edit', $roleStr)) {
+                        echo json_encode(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to perform this action.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    $device_id = escape_string($_POST['device_id'] ?? '');
+                    $allowed = ($_POST['allowed'] ?? '0') === '1';
+                    if ($device_id === '') {
+                        echo json_encode(['status' => 'false', 'title' => 'Error', 'message' => 'Invalid device ID.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    $deviceInfo = json_decode(getData($db_prefix . 'device', "WHERE device_id = '{$device_id}'"), true);
+                    if (empty($deviceInfo['status']) || empty($deviceInfo['response'])) {
+                        echo json_encode(['status' => 'false', 'title' => 'Error', 'message' => 'Device not found.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    // A device belongs to the brand it was paired for; legacy
+                    // rows carry '--' and are treated as unowned, not global.
+                    $deviceRow = $deviceInfo['response'][0];
+                    $deviceBrand = (string) ($deviceRow['brand_id'] ?? '');
+                    $activeBrand = (string) ($global_response_brand['response'][0]['brand_id'] ?? '');
+                    if ($deviceBrand !== '--' && $deviceBrand !== '' && $deviceBrand !== $activeBrand) {
+                        echo json_encode(['status' => 'false', 'title' => 'Access denied', 'message' => 'You do not have access to this device.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    ppSetDevicePaymentReview($device_id, $allowed);
+
+                    $devLabel = trim((string) ($deviceRow['name'] ?? ''));
+                    if ($devLabel === '' || $devLabel === '--') $devLabel = $device_id;
+                    echo json_encode([
+                        'status' => 'true',
+                        'title' => $allowed ? 'Permission Enabled' : 'Permission Disabled',
+                        'message' => $allowed
+                            ? "Pending payment approve/reject enabled for {$devLabel}."
+                            : "Pending payment approve/reject disabled for {$devLabel}.",
+                        'allowed' => $allowed,
+                        'csrf_token' => $new_csrf_token
+                    ]);
+                    exit();
                 }
             }
 
@@ -7018,75 +7056,11 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
 
                                     if($actionID == "approved"){
                                         if (hasPermission(json_decode($global_response_permission['response'][0]['permission'], true), 'transaction', 'approve', $global_user_response['response'][0]['role'])) {
-                                            $approveRow = $response_brand['response'][0];
-
-                                            // Only an unsettled payment may be approved. The
-                                            // bare update would also flip an already completed
-                                            // or refunded row and re-fire every downstream hook.
-                                            if (!in_array($approveRow['status'], ['pending', 'expired', 'initiated'], true)) {
+                                            $approveResult = ppApprovePendingPayment($response_brand['response'][0]);
+                                            if (!$approveResult['ok']) {
                                                 $failed[] = [
                                                     'ref' => $itemID,
-                                                    'message' => 'Only pending or expired payments can be approved.'
-                                                ];
-                                                continue;
-                                            }
-
-                                            $approveGateway = ppSettlementGateway(connectDatabase(), $db_prefix, (string) $approveRow['gateway_id'], (string) $approveRow['brand_id']);
-                                            $approveTrxId = trim((string) ($approveRow['trx_id'] ?? ''));
-
-                                            if ($approveGateway && $approveTrxId !== '' && $approveTrxId !== '--') {
-                                                // Matching SMS evidence, if any, is consumed in the
-                                                // same transaction as the completion.
-                                                $approveSms = null;
-                                                if (trim((string) ($approveRow['sender_key'] ?? '')) !== '' && trim((string) ($approveRow['sender_key'] ?? '')) !== '--') {
-                                                    $smsQuery = connectDatabase()->prepare("SELECT * FROM `{$db_prefix}sms_data`
-                                                        WHERE brand_id = ? AND sender_key = ? AND trx_id = ? AND status = 'approved' ORDER BY id DESC LIMIT 2");
-                                                    $smsQuery->execute([$approveRow['brand_id'], $approveRow['sender_key'], $approveTrxId]);
-                                                    $smsRows = $smsQuery->fetchAll(PDO::FETCH_ASSOC);
-                                                    $approveSms = count($smsRows) === 1 ? $smsRows[0] : null;
-
-                                                    if ($approveSms === null) {
-                                                        $failed[] = [
-                                                            'ref' => $itemID,
-                                                            'message' => 'No unique approved SMS evidence found for this payment.'
-                                                        ];
-                                                        continue;
-                                                    }
-                                                }
-
-                                                $approveChanges = [
-                                                    'status'       => 'completed',
-                                                    'trx_id'       => $approveTrxId,
-                                                    'updated_date' => getCurrentDatetime('Y-m-d H:i:s'),
-                                                ];
-                                                if ($approveSms !== null) {
-                                                    $approveChanges['sender'] = (string) $approveSms['number'];
-                                                }
-
-                                                if (!ppCommitPayment($approveRow, $approveGateway, $approveChanges, ['pending', 'expired'], $approveSms)) {
-                                                    $failed[] = [
-                                                        'ref' => $itemID,
-                                                        'message' => 'Payment already claimed or unavailable for approval.'
-                                                    ];
-                                                    continue;
-                                                }
-                                            } elseif ($approveGateway && $approveTrxId === '--') {
-                                                // Manual approval without a provider reference:
-                                                // pending only, never an expired payment.
-                                                $manual = connectDatabase()->prepare("UPDATE `{$db_prefix}transaction` SET status = 'completed', updated_date = ?
-                                                    WHERE id = ? AND brand_id = ? AND status = 'pending'");
-                                                $manual->execute([getCurrentDatetime('Y-m-d H:i:s'), $approveRow['id'], $approveRow['brand_id']]);
-                                                if ($manual->rowCount() !== 1) {
-                                                    $failed[] = [
-                                                        'ref' => $itemID,
-                                                        'message' => 'Payment already claimed or unavailable for approval.'
-                                                    ];
-                                                    continue;
-                                                }
-                                            } else {
-                                                $failed[] = [
-                                                    'ref' => $itemID,
-                                                    'message' => 'Payment cannot be approved without an active gateway.'
+                                                    'message' => $approveResult['message']
                                                 ];
                                                 continue;
                                             }
@@ -9908,6 +9882,106 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
     if(isset($_POST['action-companion'])){
         $action = escape_string($_POST['action-companion'] ?? '');
 
+        // Payment review from the companion app. Every route here is
+        // identified by the device token, never by an admin session: the
+        // token resolves to one paired device, which resolves to one brand.
+        if (in_array($action, ['pending-payment-count', 'pending-payments', 'pending-payment-decision',
+            'payment-summary', 'payment-detail'], true)) {
+            header('Content-Type: application/json; charset=UTF-8');
+            header('Cache-Control: no-store');
+            $respond = static function (array $result): void {
+                echo json_encode($result, JSON_INVALID_UTF8_SUBSTITUTE);
+            };
+
+            if (!empty($pp_demo_mode) || !str_starts_with($site_url, 'https://')) {
+                $respond(['status' => 'false', 'message' => 'Payment review requires a secure portal connection.']);
+                exit;
+            }
+
+            try {
+                $db = connectDatabase();
+                $selector = ppDeviceTokenSelector($db, $db_prefix, $_POST['token'] ?? null);
+                $context = $selector === '' ? ['code' => 'PAIR_REQUIRED'] : ppCompanionReviewContext($db, $db_prefix, $selector);
+                if (isset($context['code'])) {
+                    $respond(['status' => 'false', 'code' => $context['code'],
+                        'message' => $context['code'] === 'PAIR_REQUIRED'
+                            ? 'Scan a fresh device QR code from the website to enable payment review.'
+                            : 'This device no longer has access to this brand’s transactions.']);
+                    exit;
+                }
+
+                if ($action === 'payment-summary') {
+                    $respond(ppCompanionPaymentSummary($db, $db_prefix, $context));
+                    exit;
+                }
+                if ($action === 'payment-detail') {
+                    $ref = $_POST['ref'] ?? null;
+                    $respond(ppCompanionPaymentDetail($db, $db_prefix, $context, is_string($ref) ? $ref : ''));
+                    exit;
+                }
+                if ($action !== 'pending-payment-decision') {
+                    $page = filter_var($_POST['page'] ?? '1', FILTER_VALIDATE_INT) ?: 1;
+                    $filter = $_POST['filter'] ?? null;
+                    $search = $_POST['search'] ?? '';
+                    $respond(ppCompanionPendingPayments($db, $db_prefix, $context, $page, $action === 'pending-payment-count',
+                        is_string($filter) ? $filter : 'pending', is_string($search) ? $search : '', $filter === null));
+                    exit;
+                }
+
+                if (!ppDeviceCanReviewPayments((string) ($context['device']['device_id'] ?? ''))) {
+                    $respond(['status' => 'false', 'message' => 'This device is not allowed to approve or reject pending payments.']);
+                    exit;
+                }
+
+                $decision = $_POST['decision'] ?? null;
+                $ref = $_POST['ref'] ?? null;
+                if (!in_array($decision, ['approved', 'canceled'], true)
+                    || !is_string($ref) || !preg_match('/\A[A-Za-z0-9_-]{1,30}\z/', $ref)) {
+                    $respond(['status' => 'false', 'message' => 'The payment reference or decision is invalid.']);
+                    exit;
+                }
+
+                $reviewer = $context['user'];
+                $reviewBrand = $context['brand'];
+                $needed = $decision === 'approved' ? 'approve' : 'cancel';
+                if (!canAccessPage($context['permissions'], 'transaction', $reviewer['role'])
+                    || !hasPermission($context['permissions'], 'transaction', $needed, $reviewer['role'])) {
+                    $respond(['status' => 'false', 'message' => 'You do not have permission to review this payment.']);
+                    exit;
+                }
+
+                $paymentQuery = $db->prepare("SELECT * FROM `{$db_prefix}transaction` WHERE ref = ? AND brand_id = ? LIMIT 2");
+                $paymentQuery->execute([$ref, $reviewBrand['brand_id']]);
+                $payments = $paymentQuery->fetchAll(PDO::FETCH_ASSOC);
+                if (count($payments) !== 1 || $payments[0]['status'] !== 'pending') {
+                    $respond(['status' => 'false', 'message' => 'This payment is no longer available for review. Reload the list.']);
+                    exit;
+                }
+
+                $outcome = $decision === 'approved'
+                    ? ppApprovePendingPayment($payments[0])
+                    : ppCancelPendingPayment($payments[0], ['pending']);
+
+                if (!$outcome['ok']) {
+                    $respond(['status' => 'false', 'message' => $outcome['message']]);
+                    exit;
+                }
+
+                if (function_exists('ppRecordAdminAudit')) {
+                    ppRecordAdminAudit($reviewer, $reviewBrand, 'transaction-bulk-action', 'completed',
+                        "$decision $ref via device " . $context['device']['device_id']);
+                }
+
+                $respond(['status' => 'true', 'message' => $decision === 'approved'
+                    ? 'Payment approved.'
+                    : 'Payment rejected.']);
+            } catch (Throwable $error) {
+                error_log('Companion payment review failed: ' . get_class($error));
+                $respond(['status' => 'false', 'message' => 'Could not confirm the request. Refresh payments to check the latest status.']);
+            }
+            exit;
+        }
+
         if($action == ""){
             echo json_encode(['status' => "false", 'title' => 'Oops! Something went wrong', 'message' => 'Your request could not be processed. Please try again.']);
         }else{
@@ -9915,39 +9989,47 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                 if (!empty($pp_demo_mode)) {
                     echo json_encode(['status' => "false", 'title' => 'Demo Restriction', 'message' => 'This feature is disabled in the demo version.']);
                 }else{
-                    $onetimepassword = escape_string($_POST['onetimepassword'] ?? '');
-                    $name = escape_string($_POST['name'] ?? '');
-                    $model = escape_string($_POST['model'] ?? '');
-                    $android_level = escape_string($_POST['android_level'] ?? '');
-                    $app_version = escape_string($_POST['app_version'] ?? '');
+                    header('Content-Type: application/json; charset=UTF-8');
+                    header('Cache-Control: no-store');
 
-                    if($onetimepassword == ""){
-                        echo json_encode(['status' => "false", 'title' => 'Incomplete Information', 'message' => 'Please fill in all required fields before proceeding.']);
-                    }else{
-                        $params = [ ':otp' => $onetimepassword ];
-
-                        $response = json_decode(getData($db_prefix.'device','WHERE otp = :otp', '* FROM', $params),true);
-                        if($response['status'] == true){
-                            $otp_new = generateItemID();
-
-                            $columns = ['otp', 'name', 'model', 'android_level', 'app_version', 'status', 'updated_date'];
-                            $values = [$otp_new, $name, $model, $android_level, $app_version, 'used', getCurrentDatetime('Y-m-d H:i:s')];
-
-                            $condition = "id = '".$response['response'][0]['id']."'";
-
-                            updateData($db_prefix.'device', $columns, $values, $condition);
-
-                            // Store the richer hardware/OS details the companion app
-                            // sends alongside the basic fields above.
-                            if (function_exists('ppSaveDeviceInfo')) {
-                                ppSaveDeviceInfo($response['response'][0], $_POST['device_info'] ?? null);
-                            }
-
-                            echo json_encode(['status' => "true", 'token' => $otp_new]);
-                        }else{
-                            echo json_encode(['status' => "false", 'title' => 'Invalid Credentials', 'message' => 'Please enter the correct credentials or scan the QR code again.']);
-                        }
+                    $onetimepassword = $_POST['onetimepassword'] ?? null;
+                    if (!is_string($onetimepassword) || !preg_match('/\A[0-9]{10}\z/', $onetimepassword)) {
+                        echo json_encode(['status' => 'false', 'title' => 'Incomplete Information', 'message' => 'Enter a valid pairing code.']);
+                        exit;
                     }
+
+                    try {
+                        if (!ppAuthThrottle('companion-pair-ip', (string) ($_SERVER['REMOTE_ADDR'] ?? ''), 100, 600)) {
+                            echo json_encode(['status' => 'false', 'message' => 'Too many pairing attempts. Try again shortly.']);
+                            exit;
+                        }
+
+                        $details = [];
+                        foreach (['name', 'model', 'android_level', 'app_version'] as $field) {
+                            $input = $_POST[$field] ?? '';
+                            $details[$field] = is_string($input) ? substr($input, 0, 150) : '';
+                        }
+
+                        [$token, $device] = ppRedeemCompanionPairing(connectDatabase(), $db_prefix, $onetimepassword, $details);
+                    } catch (Throwable $error) {
+                        echo json_encode(['status' => 'false', 'title' => 'Invalid Credentials', 'message' => 'Use a fresh pairing code and try again.']);
+                        exit;
+                    }
+
+                    // The pair is stored; metadata or the notification must
+                    // not turn a successful pairing into an error response.
+                    try {
+                        if (function_exists('ppSaveDeviceInfo')) {
+                            ppSaveDeviceInfo(array_merge($device, $details), $_POST['device_info'] ?? null);
+                        }
+                        if (function_exists('addNotification')) {
+                            addNotification('New Device Added', 'A companion device connected successfully.', 'success');
+                        }
+                    } catch (Throwable $error) {
+                        error_log('Companion device paired, but metadata or notification could not be saved.');
+                    }
+
+                    echo json_encode(['status' => 'true', 'token' => $token]);
                 }
             }
 

@@ -20,6 +20,8 @@ require_once __DIR__ . '/pp-admin-audit.php';
 require_once __DIR__ . '/pp-security.php';
 require_once __DIR__ . '/pp-payment-settlement.php';
 require_once __DIR__ . '/pp-login-sessions.php';
+require_once __DIR__ . '/pp-companion-payments.php';
+require_once __DIR__ . '/pp-auth-policy.php';
 
 function isSecureRequest()
 {

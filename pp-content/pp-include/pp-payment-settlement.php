@@ -255,3 +255,88 @@ function ppWebhookDelivered(int $status): bool
 {
     return $status >= 200 && $status < 300;
 }
+
+/**
+ * Approve a payment that was held for review, from either the admin bulk
+ * action or the companion review app. When the payment carries a sender key
+ * the matching approved SMS is consumed as evidence in the same
+ * transaction. Returns ['ok' => bool, 'message' => string] for the caller
+ * to surface.
+ */
+function ppApprovePendingPayment(array $payment): array
+{
+    global $db_prefix;
+
+    if (!in_array($payment['status'] ?? '', ['pending', 'expired', 'initiated'], true)) {
+        return ['ok' => false, 'message' => 'Only pending or expired payments can be approved.'];
+    }
+
+    $gateway = ppSettlementGateway(connectDatabase(), $db_prefix, (string) ($payment['gateway_id'] ?? ''), (string) ($payment['brand_id'] ?? ''));
+    $trxId = trim((string) ($payment['trx_id'] ?? ''));
+
+    if (!$gateway) {
+        return ['ok' => false, 'message' => 'Payment cannot be approved without an active gateway.'];
+    }
+
+    if ($trxId === '' || $trxId === '--') {
+        // Manual approval without a provider reference: a pending payment
+        // only, never an expired one.
+        $manual = connectDatabase()->prepare("UPDATE `{$db_prefix}transaction` SET status = 'completed', updated_date = ?
+            WHERE id = ? AND brand_id = ? AND status = 'pending'");
+        $manual->execute([getCurrentDatetime('Y-m-d H:i:s'), $payment['id'], $payment['brand_id']]);
+
+        return $manual->rowCount() === 1
+            ? ['ok' => true, 'message' => '']
+            : ['ok' => false, 'message' => 'Payment already claimed or unavailable for approval.'];
+    }
+
+    $sms = null;
+    $senderKey = trim((string) ($payment['sender_key'] ?? ''));
+    if ($senderKey !== '' && $senderKey !== '--') {
+        $smsQuery = connectDatabase()->prepare("SELECT * FROM `{$db_prefix}sms_data`
+            WHERE brand_id = ? AND sender_key = ? AND trx_id = ? AND status = 'approved' ORDER BY id DESC LIMIT 2");
+        $smsQuery->execute([$payment['brand_id'], $senderKey, $trxId]);
+        $smsRows = $smsQuery->fetchAll(PDO::FETCH_ASSOC);
+        $sms = count($smsRows) === 1 ? $smsRows[0] : null;
+
+        if ($sms === null) {
+            return ['ok' => false, 'message' => 'No unique approved SMS evidence found for this payment.'];
+        }
+    }
+
+    $changes = [
+        'status'       => 'completed',
+        'trx_id'       => $trxId,
+        'updated_date' => getCurrentDatetime('Y-m-d H:i:s'),
+    ];
+    if ($sms !== null) {
+        $changes['sender'] = (string) $sms['number'];
+    }
+
+    return ppCommitPayment($payment, $gateway, $changes, ['pending', 'expired'], $sms)
+        ? ['ok' => true, 'message' => '']
+        : ['ok' => false, 'message' => 'Payment already claimed or unavailable for approval.'];
+}
+
+/**
+ * Cancel a payment that is still open. Completed and refunded payments are
+ * never overwritten: the status guard is part of the UPDATE, so a payment
+ * completed by a concurrent request is left alone.
+ */
+function ppCancelPendingPayment(array $payment, array $allowedStatuses = ['pending', 'expired', 'initiated']): array
+{
+    global $db_prefix;
+
+    if ($allowedStatuses === []) {
+        return ['ok' => false, 'message' => 'Only pending, expired or initiated payments can be canceled.'];
+    }
+
+    $placeholders = implode(',', array_fill(0, count($allowedStatuses), '?'));
+    $cancel = connectDatabase()->prepare("UPDATE `{$db_prefix}transaction` SET status = 'canceled', updated_date = ?
+        WHERE id = ? AND brand_id = ? AND status IN ($placeholders)");
+    $cancel->execute([getCurrentDatetime('Y-m-d H:i:s'), $payment['id'], $payment['brand_id'], ...$allowedStatuses]);
+
+    return $cancel->rowCount() === 1
+        ? ['ok' => true, 'message' => '']
+        : ['ok' => false, 'message' => 'Only pending, expired or initiated payments can be canceled.'];
+}

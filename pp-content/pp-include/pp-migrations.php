@@ -416,5 +416,44 @@
                     );
                 },
             ],
+            [
+                'id' => '2026_12_30_companion_review_devices',
+                'run' => static function (PDO $pdo, string $prefix): void {
+                    // Links a paired companion device (device row id) to the
+                    // brand it was paired for. The pairing code is issued from
+                    // a brand context, and the companion API resolves the
+                    // brand from here, so a device cannot review another
+                    // brand's payments.
+                    $table = $prefix . 'companion_review_devices';
+
+                    if (!ppMigrationTableExists($pdo, $table)) {
+                        $pdo->exec("CREATE TABLE `{$table}` (
+                            `device_row` int(11) NOT NULL,
+                            `brand_id` varchar(15) NOT NULL,
+                            PRIMARY KEY (`device_row`),
+                            KEY `brand_id` (`brand_id`)
+                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+                    }
+                },
+            ],
+            [
+                'id' => '2026_12_30_auth_state',
+                'run' => static function (PDO $pdo, string $prefix): void {
+                    // Fixed-window attempt counter (and, later, single-use
+                    // recovery codes, hence the nullable secret_hash column).
+                    $table = $prefix . 'auth_state';
+
+                    if (!ppMigrationTableExists($pdo, $table)) {
+                        $pdo->exec("CREATE TABLE `{$table}` (
+                            `state_key` char(64) CHARACTER SET ascii NOT NULL,
+                            `expires_at` bigint(20) unsigned NOT NULL,
+                            `attempts` int(10) unsigned NOT NULL DEFAULT 0,
+                            `secret_hash` varchar(255) CHARACTER SET ascii DEFAULT NULL,
+                            PRIMARY KEY (`state_key`),
+                            KEY `expires_at` (`expires_at`)
+                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+                    }
+                },
+            ],
         ];
     }

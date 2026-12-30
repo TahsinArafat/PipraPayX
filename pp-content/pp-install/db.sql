@@ -659,6 +659,30 @@ CREATE TABLE `pp_login_session_meta` (
   `ip_address` varchar(45) NOT NULL DEFAULT ''
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_companion_review_devices`
+--
+
+CREATE TABLE `pp_companion_review_devices` (
+  `device_row` int(11) NOT NULL,
+  `brand_id` varchar(15) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_auth_state`
+--
+
+CREATE TABLE `pp_auth_state` (
+  `state_key` char(64) CHARACTER SET ascii NOT NULL,
+  `expires_at` bigint(20) unsigned NOT NULL,
+  `attempts` int(10) unsigned NOT NULL DEFAULT 0,
+  `secret_hash` varchar(255) CHARACTER SET ascii DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 --
 -- Indexes for dumped tables
 --
@@ -919,6 +943,20 @@ ALTER TABLE `pp_security_requests`
 ALTER TABLE `pp_login_session_meta`
   ADD PRIMARY KEY (`session_id`),
   ADD KEY `known_browser` (`device_hash`,`pending`);
+
+--
+-- Indexes for table `pp_companion_review_devices`
+--
+ALTER TABLE `pp_companion_review_devices`
+  ADD PRIMARY KEY (`device_row`),
+  ADD KEY `brand_id` (`brand_id`);
+
+--
+-- Indexes for table `pp_auth_state`
+--
+ALTER TABLE `pp_auth_state`
+  ADD PRIMARY KEY (`state_key`),
+  ADD KEY `expires_at` (`expires_at`);
 
 --
 -- AUTO_INCREMENT for dumped tables
