@@ -73,6 +73,18 @@
     header('X-Content-Type-Options: nosniff');
     header('Referrer-Policy: strict-origin-when-cross-origin');
 
+    // Browser error beacon. Handled before routing because it is a JSON POST
+    // endpoint, not a page, and must answer 204 without emitting HTML.
+    if (($_GET['page'] ?? '') === 'browser-error-report') {
+        if (file_exists(__DIR__ . '/pp-content/pp-include/pp-browser-errors.php')) {
+            require_once __DIR__ . '/pp-content/pp-include/pp-browser-errors.php';
+            pp_receive_browser_error(__DIR__ . '/pp-config.php');
+        } else {
+            http_response_code(404);
+        }
+        exit;
+    }
+
     /*
     |--------------------------------------------------------------------------
     | Get Requested Page

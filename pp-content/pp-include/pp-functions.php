@@ -15,6 +15,7 @@ $pp_functions_loaded = true;
 require_once __DIR__ . '/pp-network-policy.php';
 require_once __DIR__ . '/pp-api-monitor.php';
 require_once __DIR__ . '/pp-device-info.php';
+require_once __DIR__ . '/pp-browser-errors.php';
 
 function isSecureRequest()
 {
@@ -4790,4 +4791,34 @@ function pp_extract_bank_sms_payer(string $smsMessage, string $smsType = 'Bank',
         }
     }
     return '--';
+}
+
+/**
+ * URL base path the application is served under.
+ *
+ * "/" when the app root is the document root, or "/subdir/" when it sits in a
+ * subdirectory, derived from the real paths when they are available and from
+ * the script name otherwise.
+ */
+function pp_application_base_path(array $server, ?string $application_root = null): string {
+    $root = realpath($application_root ?? __DIR__ . '/../..');
+    $document_root = !empty($server['DOCUMENT_ROOT']) ? realpath($server['DOCUMENT_ROOT']) : false;
+    if ($root !== false && $document_root !== false) {
+        $root = rtrim(str_replace('\\', '/', $root), '/');
+        $document_root = rtrim(str_replace('\\', '/', $document_root), '/');
+        $same = PHP_OS_FAMILY === 'Windows' ? strcasecmp($root, $document_root) === 0 : $root === $document_root;
+        if ($same) return '/';
+        $prefix = $document_root . '/';
+        $inside = PHP_OS_FAMILY === 'Windows'
+            ? strncasecmp($root, $prefix, strlen($prefix)) === 0
+            : str_starts_with($root, $prefix);
+        if ($inside) return '/' . substr($root, strlen($prefix)) . '/';
+    }
+
+    foreach (['SCRIPT_NAME', 'ORIG_SCRIPT_NAME', 'PHP_SELF'] as $key) {
+        if (preg_match('#^(.*?/)index\.php(?:/.*)?$#i', (string) ($server[$key] ?? ''), $match)) {
+            return $match[1];
+        }
+    }
+    return '/';
 }
