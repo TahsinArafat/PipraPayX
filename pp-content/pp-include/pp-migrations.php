@@ -153,6 +153,28 @@
         $pdo->exec("ALTER TABLE `{$table}` ADD {$definition}");
     }
 
+    /**
+     * Add a foreign key when the same column is not already constrained.
+     * Checked against KEY_COLUMN_USAGE, which is where MySQL records the
+     * constraint name; re-running the migration must not add a second one.
+     */
+    function ppMigrationAddForeignKey(PDO $pdo, string $table, string $column, string $refTable, string $refColumn, string $onDelete = ''): void
+    {
+        $query = $pdo->prepare(
+            'SELECT COUNT(*) FROM information_schema.KEY_COLUMN_USAGE
+             WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t
+               AND COLUMN_NAME = :c AND REFERENCED_TABLE_NAME = :r'
+        );
+        $query->execute([':t' => $table, ':c' => $column, ':r' => $refTable]);
+
+        if ((int) $query->fetchColumn() > 0) {
+            return;
+        }
+
+        $suffix = $onDelete !== '' ? ' ' . $onDelete : '';
+        $pdo->exec("ALTER TABLE `{$table}` ADD CONSTRAINT `fk_{$table}_{$column}` FOREIGN KEY (`{$column}`) REFERENCES `{$refTable}` (`{$refColumn}`){$suffix}");
+    }
+
     function ppMigrationList(): array
     {
         return [
@@ -360,6 +382,38 @@
                             PRIMARY KEY (`scope`,`request_key`)
                         ) ENGINE=InnoDB");
                     }
+                },
+            ],
+            [
+                'id' => '2026_12_30_login_session_meta',
+                'run' => static function (PDO $pdo, string $prefix): void {
+                    // One row per browser_log session. Carries the device hash
+                    // that decides whether a browser has been seen before, the
+                    // richer OS/IP details, and the pending flag for a session
+                    // that has not cleared 2FA yet.
+                    $table = $prefix . 'login_session_meta';
+
+                    if (!ppMigrationTableExists($pdo, $table)) {
+                        $pdo->exec("CREATE TABLE `{$table}` (
+                            `session_id` int(11) NOT NULL,
+                            `pending` tinyint(1) NOT NULL DEFAULT 0,
+                            `last_seen_at` datetime DEFAULT NULL,
+                            `device_hash` char(64) DEFAULT NULL,
+                            `os` varchar(20) NOT NULL DEFAULT '',
+                            `ip_address` varchar(45) NOT NULL DEFAULT '',
+                            PRIMARY KEY (`session_id`),
+                            KEY `known_browser` (`device_hash`,`pending`)
+                        ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+                    }
+
+                    ppMigrationAddForeignKey(
+                        $pdo,
+                        $table,
+                        'session_id',
+                        $prefix . 'browser_log',
+                        'id',
+                        'ON DELETE CASCADE'
+                    );
                 },
             ],
         ];

@@ -644,6 +644,21 @@ CREATE TABLE `pp_security_requests` (
   `request_hash` char(64) CHARACTER SET ascii NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_login_session_meta`
+--
+
+CREATE TABLE `pp_login_session_meta` (
+  `session_id` int(11) NOT NULL,
+  `pending` tinyint(1) NOT NULL DEFAULT 0,
+  `last_seen_at` datetime DEFAULT NULL,
+  `device_hash` char(64) DEFAULT NULL,
+  `os` varchar(20) NOT NULL DEFAULT '',
+  `ip_address` varchar(45) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
+
 --
 -- Indexes for dumped tables
 --
@@ -897,6 +912,13 @@ ALTER TABLE `pp_update_logs`
 --
 ALTER TABLE `pp_security_requests`
   ADD PRIMARY KEY (`scope`,`request_key`);
+
+--
+-- Indexes for table `pp_login_session_meta`
+--
+ALTER TABLE `pp_login_session_meta`
+  ADD PRIMARY KEY (`session_id`),
+  ADD KEY `known_browser` (`device_hash`,`pending`);
 
 --
 -- AUTO_INCREMENT for dumped tables

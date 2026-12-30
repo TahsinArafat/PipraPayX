@@ -246,6 +246,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
     $site_url = pp_site_url('fulldomain').'/'.$directory;
 
     if(isset($_GET['logout'])){
+        try {
+            if (file_exists(__DIR__.'/../../pp-config.php')) {
+                ppEndCurrentLoginSession((string) (getCookie('pp_admin') ?? getCookie('pp_2fa') ?? ''));
+            }
+        } catch (Throwable $error) {
+            error_log('Could not expire login session: ' . $error->getMessage());
+        }
         logoutCookie();
 ?>
         <script>
@@ -270,7 +277,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
             $params = [ ':cookie' => $pp_admin, ':status' => 'active' ];
 
             $global_cookie_response = json_decode(getData($db_prefix.'browser_log', 'WHERE cookie= :cookie AND status= :status', '* FROM', $params), true);
-            if($global_cookie_response['status'] == true){
+            if($global_cookie_response['status'] == true
+                && empty(($loginSessionMeta = ppLoginSessionMeta((int)$global_cookie_response['response'][0]['id']))['pending'])){
                 $params = [ ':a_id' => $global_cookie_response['response'][0]['a_id'] ];
 
                 $global_user_response = json_decode(getData($db_prefix.'admin', 'WHERE a_id= :a_id', '* FROM', $params), true);
@@ -331,7 +339,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                 $params = [ ':cookie' => getCookie('pp_2fa'), ':status' => 'active' ];
 
                 $global_cookie_response = json_decode(getData($db_prefix.'browser_log', 'WHERE cookie= :cookie AND status= :status', '* FROM', $params), true);
-                if($global_cookie_response['status'] == true){
+                if($global_cookie_response['status'] == true
+                    && (!($pendingSessionMeta = ppLoginSessionMeta((int)$global_cookie_response['response'][0]['id'])) || !empty($pendingSessionMeta['pending']))){
                     $params = [ ':a_id' => $global_cookie_response['response'][0]['a_id'], ':2fa_status' => 'enable' ];
 
                     $global_user_response = json_decode(getData($db_prefix.'admin', 'WHERE a_id= :a_id AND 2fa_status= :2fa_status', '* FROM', $params), true);
@@ -390,6 +399,17 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
     }
 
     if($global_user_login == true){
+        // Track activity for the login-sessions view. ppMarkLoginSessionSeen
+        // throttles itself to one write per five minutes, so this is cheap on
+        // every authenticated request.
+        if (!empty($pp_admin) && ($global_user_response['response'][0]['status'] ?? '') === 'active' && !empty($global_cookie_response['response'][0]['id'])) {
+            try {
+                ppMarkLoginSessionSeen($global_cookie_response['response'][0], $loginSessionMeta ?? []);
+            } catch (Throwable $error) {
+                error_log('Could not update session activity: ' . $error->getMessage());
+            }
+        }
+
         $global_brand_currency_code = $global_response_brand['response'][0]['currency_code'];
         $global_brand_currency_symbol = $global_response_brand['response'][0]['currency_code'];
         $global_brand_currency_rate = 1;
@@ -442,6 +462,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
             //$_SESSION['csrf_token'] = bin2hex(random_bytes(32));
             $new_csrf_token = $_SESSION['csrf_token'];
 
+            // Handlers that report their affected-row count with
+            // ppAdminAuditWriteResult() need this state to exist; without it the
+            // call is a silent no-op and the audit entry is skipped.
+            if ($global_user_login && is_string($action) && isset(PP_ADMIN_AUDIT_ACTIONS[$action])) {
+                $ppAdminAuditWriteState = ['changed' => 0, 'failed' => false];
+            }
+
             if(isset($_POST['my-two-step-verify-code'])){
                 $auth_code = $_POST['my-two-step-verify-code'] ?? '';
 
@@ -489,7 +516,6 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                         if (password_verify($password, $response['response'][0]['password'])) {
                             if ($response['response'][0]['status'] == "active") {
                                 $cookie = bin2hex(random_bytes(16));
-                                $userInfo = getUserDeviceInfo();
 
                                 $params = [ ':a_id' => $response['response'][0]['a_id'], ':status' => 'active' ];
 
@@ -522,10 +548,7 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                     updateData($db_prefix.'admin', $columns, $values, $condition);
                                 }
 
-                                $columns = ['a_id', 'cookie', 'browser', 'device', 'ip', 'created_date', 'updated_date'];
-                                $values = [$response['response'][0]['a_id'], $cookie, $userInfo['browser'], $userInfo['device'], $userInfo['ip_address'], getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                insertData($db_prefix.'browser_log', $columns, $values);
+                                ppRegisterLoginSession((string) $response['response'][0]['a_id'], $cookie, $response['response'][0]['2fa_status'] === 'enable');
 
                                 echo json_encode(['status' => "true", 'target' => $target, 'session_token' => $cookie, 'csrf_token' => $new_csrf_token]);
                             }else{
@@ -535,7 +558,6 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                             if (password_verify($password, $response['response'][0]['temp_password'])) {
                                 if ($response['response'][0]['status'] == "active") {
                                     $cookie = bin2hex(random_bytes(16));
-                                    $userInfo = getUserDeviceInfo();
 
                                     $params = [ ':a_id' => $response['response'][0]['a_id'], ':status' => 'active' ];
 
@@ -568,10 +590,7 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                         updateData($db_prefix.'admin', $columns, $values, $condition);
                                     }
 
-                                    $columns = ['a_id', 'cookie', 'browser', 'device', 'ip', 'created_date', 'updated_date'];
-                                    $values = [$response['response'][0]['a_id'], $cookie, $userInfo['browser'], $userInfo['device'], $userInfo['ip_address'], getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                    insertData($db_prefix.'browser_log', $columns, $values);
+                                    ppRegisterLoginSession((string) $response['response'][0]['a_id'], $cookie, $response['response'][0]['2fa_status'] === 'enable');
 
                                     echo json_encode(['status' => "true", 'target' => $target, 'session_token' => $cookie, 'csrf_token' => $new_csrf_token]);
                                 }else{
@@ -610,6 +629,11 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                             $check = $ga->verifyCode($response['response'][0]['2fa_secret'], $code_one.$code_two.$code_three.$code_four.$code_five.$code_six, 2);
 
                             if ($check) {
+                                if (!ppCompleteLoginSession($global_cookie_response['response'][0])) {
+                                    echo json_encode(['status' => "false", 'title' => 'Session ended', 'message' => 'Sign in again to continue.', 'csrf_token' => $new_csrf_token]);
+                                    exit;
+                                }
+
                                 logoutCookie();
 
                                 setsCookie('pp_brand', $global_response_brand['response'][0]['brand_id']);
@@ -780,11 +804,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                             exit();
                         }
 
-                        $columns = ['status', 'updated_date'];
-                        $values = ['expired', getCurrentDatetime('Y-m-d H:i:s')];
-                        $condition = "a_id = '".$global_user_response['response'][0]['a_id']."' AND cookie NOT IN ('".$pp_admin."')";
-
-                        updateData($db_prefix.'browser_log', $columns, $values, $condition);
+                        $endedSessions = ppEndOtherLoginSessions((string) $global_user_response['response'][0]['a_id'], (string) (getCookie('pp_admin') ?? ''));
+                        ppAdminAuditWriteResult($endedSessions);
 
                         echo json_encode(['status' => 'true', 'title' => 'Logged Out Successfully', 'message' => 'You have been logged out of all other browser sessions.', 'csrf_token' => $new_csrf_token]);
                     }
@@ -858,6 +879,52 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                 }
 
                 echo json_encode($auditResult, JSON_INVALID_UTF8_SUBSTITUTE);
+                exit;
+            }
+
+            if ($action === 'activities-sign-out-session' || ($action == "activities-list" && isset($_POST['limit']))) {
+                $result = ['status' => 'false', 'csrf_token' => $new_csrf_token];
+                $sessionCookie = (string) (getCookie('pp_admin') ?? '');
+
+                if (!$global_user_login || $sessionCookie === '' || ($global_user_response['response'][0]['status'] ?? '') !== 'active') {
+                    $result['message'] = 'Sign in again to manage your sessions.';
+                } else {
+                    $account = (string) $global_user_response['response'][0]['a_id'];
+
+                    try {
+                        if ($action == "activities-list") {
+                            $timezone = (string) ($global_response_brand['response'][0]['timezone'] ?? 'Asia/Dhaka');
+                            if ($timezone === '' || $timezone === '--') {
+                                $timezone = 'Asia/Dhaka';
+                            }
+
+                            $result += ppListLoginSessions($account, $sessionCookie, $_POST, $timezone);
+                            $result['status'] = 'true';
+                        } elseif (!empty($pp_demo_mode)) {
+                            $result['message'] = 'Session sign-out is disabled in the demo.';
+                        } elseif (!$global_two_fector_validate) {
+                            $result['message'] = 'Confirm your identity to sign out other sessions.';
+                        } else {
+                            $target = $_POST['session'] ?? '';
+                            $id = $target === 'other' ? null : filter_var($target, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+                            if ($id === false) throw new InvalidArgumentException('Select a valid session.');
+
+                            $ended = ppEndOtherLoginSessions($account, $sessionCookie, $id);
+                            ppAdminAuditWriteResult($ended);
+                            $result['status'] = $ended || $id === null ? 'true' : 'false';
+                            $result['message'] = $ended
+                                ? ($ended === 1 ? 'Session signed out.' : "$ended sessions signed out.")
+                                : ($id === null ? 'There are no other sessions to sign out.' : 'This session is already signed out or unavailable.');
+                        }
+                    } catch (InvalidArgumentException $error) {
+                        $result['message'] = $error->getMessage();
+                    } catch (Throwable $error) {
+                        error_log('Login sessions: ' . $error->getMessage());
+                        $result['message'] = 'Could not complete the session request. Try again.';
+                    }
+                }
+
+                echo ppAdminAuditJson($result, JSON_INVALID_UTF8_SUBSTITUTE);
                 exit;
             }
 
