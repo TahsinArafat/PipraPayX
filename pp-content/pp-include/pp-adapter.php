@@ -836,6 +836,31 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                 }
             }
 
+            if ($action === 'admin-audit-list') {
+                require_once __DIR__ . '/pp-admin-audit.php';
+
+                $auditActor = $global_user_response['response'][0] ?? [];
+                $auditResult = ['status' => 'false', 'csrf_token' => $new_csrf_token];
+
+                if (!$global_user_login || empty($auditActor['a_id']) || ($auditActor['status'] ?? '') !== 'active') {
+                    $auditResult['message'] = 'Sign in to view activity.';
+                } else {
+                    try {
+                        $auditTimezone = (string) ($global_response_brand['response'][0]['timezone'] ?? 'Asia/Dhaka');
+                        $auditResult += ppAdminAuditList($auditActor, $_POST, $auditTimezone);
+                        $auditResult['status'] = 'true';
+                    } catch (InvalidArgumentException $error) {
+                        $auditResult['message'] = $error->getMessage();
+                    } catch (Throwable $error) {
+                        error_log('Admin audit list failed: ' . $error->getMessage());
+                        $auditResult['message'] = 'Could not load activities.';
+                    }
+                }
+
+                echo json_encode($auditResult, JSON_INVALID_UTF8_SUBSTITUTE);
+                exit;
+            }
+
             if($action == "activities-list"){
                 if($global_user_login == true){
                     $search_input = escape_string($_POST['search_input'] ?? '');
@@ -7119,6 +7144,26 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
 
                             if (!empty($all_transactions)) {
                                 do_action('transactions.updated', $all_transactions);
+                            }
+
+                            // Record the bulk action against the audit trail. This
+                            // is the one call site the fork instruments, because it
+                            // is where money moves without a per-transaction page.
+                            if (function_exists('ppRecordAdminAudit')) {
+                                $auditSelected = is_array($selected_ids) ? count($selected_ids) : 0;
+                                $auditOutcome = !empty($failed) ? 'partial' : 'completed';
+                                $auditTarget = $actionsID . ' ' . $auditSelected . ' transaction' . ($auditSelected === 1 ? '' : 's');
+                                if (!empty($failed)) {
+                                    $auditTarget .= ' (' . count($failed) . ' failed)';
+                                }
+
+                                ppRecordAdminAudit(
+                                    $global_user_response['response'][0] ?? [],
+                                    $global_response_brand['response'][0] ?? [],
+                                    'transaction-bulk-action',
+                                    $auditOutcome,
+                                    $auditTarget
+                                );
                             }
 
                             if (!empty($failed)) {

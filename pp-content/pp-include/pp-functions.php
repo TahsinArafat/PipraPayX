@@ -16,6 +16,7 @@ require_once __DIR__ . '/pp-network-policy.php';
 require_once __DIR__ . '/pp-api-monitor.php';
 require_once __DIR__ . '/pp-device-info.php';
 require_once __DIR__ . '/pp-browser-errors.php';
+require_once __DIR__ . '/pp-admin-audit.php';
 
 function isSecureRequest()
 {
