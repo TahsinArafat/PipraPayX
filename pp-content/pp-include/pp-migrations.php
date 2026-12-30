@@ -455,5 +455,67 @@
                     }
                 },
             ],
+            [
+                'id' => '2026_12_30_payment_push_outbox',
+                'run' => static function (PDO $pdo, string $prefix): void {
+                    // Tables for the payment push outbox: queued alerts, the
+                    // registered device tokens, and per-device delivery state.
+                    // No triggers: creating one needs SUPER while binary
+                    // logging is on, so the event is queued from the
+                    // application (ppQueuePaymentPushEvent) instead.
+                    require_once __DIR__ . '/pp-payment-push-outbox.php';
+
+                    ppInstallPaymentPushOutbox($pdo, $prefix);
+                },
+            ],
+            [
+                'id' => '2026_12_30_collation_align',
+                'run' => static function (PDO $pdo, string $prefix): void {
+                    // Tables added by the earlier entries inherited the MySQL 8
+                    // server default (utf8mb4_0900_ai_ci), while the existing
+                    // tables and the connection itself use utf8mb4_general_ci.
+                    // Comparing the two raises "Illegal mix of collations", so
+                    // a join between a new table and pp_transaction (or a bound
+                    // parameter) failed outright.
+                    $names = ['admin_audit', 'bank_auto_checkout', 'companion_review_devices', 'device_details',
+                        'login_session_meta', 'notification_meta', 'notification_state',
+                        'payment_push_deliveries', 'payment_push_events', 'system_logs',
+                        'auth_state', 'payment_push_devices', 'security_requests', 'update_logs'];
+
+                    $probe = $pdo->prepare(
+                        "SELECT COUNT(*) FROM information_schema.COLUMNS
+                         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t
+                           AND COLLATION_NAME LIKE 'utf8mb4\\_%'
+                           AND COLLATION_NAME <> 'utf8mb4_general_ci'"
+                    );
+                    $defaults = $pdo->prepare(
+                        "SELECT COUNT(*) FROM information_schema.TABLES
+                         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t
+                           AND TABLE_COLLATION LIKE 'utf8mb4\\_%'
+                           AND TABLE_COLLATION <> 'utf8mb4_general_ci'"
+                    );
+
+                    foreach ($names as $name) {
+                        $table = $prefix . $name;
+                        if (!ppMigrationTableExists($pdo, $table)) {
+                            continue;
+                        }
+
+                        $probe->execute([':t' => $table]);
+                        if ((int) $probe->fetchColumn() > 0) {
+                            $pdo->exec("ALTER TABLE `{$table}` CONVERT TO CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci");
+                            continue;
+                        }
+
+                        // Only ascii columns left, which compare fine against
+                        // utf8mb4. Align the table default so a column added
+                        // later does not reintroduce the mismatch.
+                        $defaults->execute([':t' => $table]);
+                        if ((int) $defaults->fetchColumn() > 0) {
+                            $pdo->exec("ALTER TABLE `{$table}` DEFAULT CHARACTER SET utf8mb4 COLLATE utf8mb4_general_ci");
+                        }
+                    }
+                },
+            ],
         ];
     }
