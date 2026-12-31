@@ -517,5 +517,28 @@
                     }
                 },
             ],
+            [
+                'id' => '2026_12_31_transaction_status_expired',
+                'run' => static function (PDO $pdo, string $prefix): void {
+                    // The settlement layer tests for 'expired' (ppCommitPayment,
+                    // ppMarkPaymentPending), so the column must be able to hold it.
+                    $table = $prefix . 'transaction';
+
+                    if (!ppMigrationTableExists($pdo, $table)) {
+                        return;
+                    }
+
+                    $column = $pdo->prepare(
+                        'SELECT COLUMN_TYPE FROM information_schema.COLUMNS
+                         WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = :t AND COLUMN_NAME = :c'
+                    );
+                    $column->execute([':t' => $table, ':c' => 'status']);
+                    $type = (string) $column->fetchColumn();
+
+                    if ($type !== '' && stripos($type, "'expired'") === false) {
+                        $pdo->exec("ALTER TABLE `{$table}` MODIFY `status` ENUM('completed','pending','refunded','initiated','canceled','expired') NOT NULL DEFAULT 'initiated'");
+                    }
+                },
+            ],
         ];
     }
