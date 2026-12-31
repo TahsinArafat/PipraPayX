@@ -465,7 +465,7 @@ CREATE TABLE `pp_transaction` (
   `sender_type` varchar(11) NOT NULL,
   `source_info` text NULL,
   `metadata` text NULL,
-  `status` enum('completed','pending','refunded','initiated','canceled') NOT NULL DEFAULT 'initiated',
+  `status` enum('completed','pending','refunded','initiated','canceled','expired') NOT NULL DEFAULT 'initiated',
   `return_url` text NULL,
   `webhook_url` text NULL,
   `created_date` varchar(20) NOT NULL,
