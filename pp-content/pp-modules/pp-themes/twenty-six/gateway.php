@@ -4,12 +4,44 @@
         exit('Direct access not allowed');
     }
 
+    // Stored-XSS guard for staff-writable theme/gateway values rendered on
+    // public checkout pages. Colors are validated (not merely escaped,
+    // because they land inside <style>/style="" where HTML-escaping does
+    // not stop a `</style><script>` or `;}` breakout); anything that is
+    // not a plain hex/rgb()/hsl()/named color falls back to a safe default.
+    if (!function_exists('pp_theme_safe_color')) {
+        function pp_theme_safe_color($value, $default = '#2563eb') {
+            $v = trim((string)($value ?? ''));
+            if ($v === '' || $v === '--') return $default;
+            if (preg_match('/^#(?:[0-9a-fA-F]{3,4}|[0-9a-fA-F]{6}|[0-9a-fA-F]{8})$/', $v)) return $v;
+            if (preg_match('/^(?:rgb|rgba|hsl|hsla)\(\s*-?[0-9.]+(?:%|deg)?(?:\s*[, ]\s*-?[0-9.]+%?){2}(?:\s*(?:,|\/)\s*[0-9.]+%?)?\s*\)$/i', $v)) return $v;
+            static $named = null;
+            if ($named === null) {
+                $named = array_flip(explode(' ', 'aliceblue antiquewhite aqua aquamarine azure beige bisque black blanchedalmond blue blueviolet brown burlywood cadetblue chartreuse chocolate coral cornflowerblue cornsilk crimson cyan darkblue darkcyan darkgoldenrod darkgray darkgreen darkgrey darkkhaki darkmagenta darkolivegreen darkorange darkorchid darkred darksalmon darkseagreen darkslateblue darkslategray darkslategrey darkturquoise darkviolet deeppink deepskyblue dimgray dimgrey dodgerblue firebrick floralwhite forestgreen fuchsia gainsboro ghostwhite gold goldenrod gray green greenyellow grey honeydew hotpink indianred indigo ivory khaki lavender lavenderblush lawngreen lemonchiffon lightblue lightcoral lightcyan lightgoldenrodyellow lightgray lightgreen lightgrey lightpink lightsalmon lightseagreen lightskyblue lightslategray lightslategrey lightsteelblue lightyellow lime limegreen linen magenta maroon mediumaquamarine mediumblue mediumorchid mediumpurple mediumseagreen mediumslateblue mediumspringgreen mediumturquoise mediumvioletred midnightblue mintcream mistyrose moccasin navajowhite navy oldlace olive olivedrab orange orangered orchid palegoldenrod palegreen paleturquoise palevioletred papayawhip peachpuff peru pink plum powderblue purple rebeccapurple red rosybrown royalblue saddlebrown salmon sandybrown seagreen seashell sienna silver skyblue slateblue slategray slategrey snow springgreen steelblue tan teal thistle tomato transparent turquoise violet wheat white whitesmoke yellow yellowgreen'));
+            }
+            $lower = strtolower($v);
+            return isset($named[$lower]) ? $lower : $default;
+        }
+    }
+    // Background-image URL guard: reject quotes/parens/semicolons/angle
+    // brackets/whitespace/backslashes and non-http(s) schemes so the value
+    // cannot break out of url('...') inside <style> or style="...".
+    if (!function_exists('pp_theme_safe_bg_url')) {
+        function pp_theme_safe_bg_url($value) {
+            $v = trim((string)($value ?? ''));
+            if ($v === '' || $v === '--') return '';
+            if (preg_match('/[\s\'"()<>;\\\\]/', $v)) return '';
+            if (preg_match('#^[a-z][a-z0-9+.-]*:#i', $v) && !preg_match('#^https?://#i', $v)) return '';
+            return $v;
+        }
+    }
+
     if(isset($_GET['lang'])){
         if($_GET['lang'] !== ""){
             pp_set_lang($_GET['lang']);
 ?>
             <script>
-                location.href = '<?php echo pp_checkout_address().'?gateway='.$_GET['gateway'];?>';
+                location.href = <?php echo json_encode(pp_checkout_address().'?gateway='.urlencode((string)($_GET['gateway'] ?? '')), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
             </script>
 <?php
             exit();
@@ -23,23 +55,181 @@
             http_response_code(403);
             exit('Direct access not allowed');
         }
+        if (isset($gateway_info['gateway']) && is_array($gateway_info['gateway'])) {
+            $gateway_info['gateway']['primary_color'] = pp_theme_safe_color($gateway_info['gateway']['primary_color'] ?? '', '#2563eb');
+            $gateway_info['gateway']['text_color'] = pp_theme_safe_color($gateway_info['gateway']['text_color'] ?? '', '#ffffff');
+            if (isset($gateway_info['gateway']['btn_color'])) {
+                $gateway_info['gateway']['btn_color'] = pp_theme_safe_color($gateway_info['gateway']['btn_color'], '#2563eb');
+            }
+            if (isset($gateway_info['gateway']['btn_text_color'])) {
+                $gateway_info['gateway']['btn_text_color'] = pp_theme_safe_color($gateway_info['gateway']['btn_text_color'], '#ffffff');
+            }
+        }
     }else{
         http_response_code(403);
         exit('Direct access not allowed');
     }
-?>
 
+    // Checkout Session Expiry Guard (matches Stripe / Paymently professional flow)
+    $pp_gw_brand_id = $data['transaction']['brand_id'] ?? ($data['brand']['id'] ?? '');
+    $pp_gw_expiry_min = intval(get_env('checkout_expiry_time', $pp_gw_brand_id, '15'));
+    $pp_gw_remaining_sec = 0;
+    $pp_gw_is_expired = false;
+    if ($pp_gw_expiry_min > 0 && !empty($data['transaction']['created_date'])) {
+        try {
+            $dtGwCreated = new DateTime($data['transaction']['created_date'], new DateTimeZone('UTC'));
+            $pp_gw_remaining_sec = ($dtGwCreated->getTimestamp() + ($pp_gw_expiry_min * 60)) - time();
+            if ($pp_gw_remaining_sec <= 0) {
+                $pp_gw_remaining_sec = 0;
+                $pp_gw_is_expired = true;
+            }
+        } catch (Exception $e) {
+            $pp_gw_remaining_sec = $pp_gw_expiry_min * 60;
+        }
+    }
+
+    $pp_gw_return_url = '';
+    foreach ([
+        $data['transaction']['cancel_url'] ?? '',
+        $data['transaction']['raw_return_url'] ?? '',
+        $data['transaction']['return_url'] ?? '',
+        $data['brand']['redirect_url'] ?? '',
+        $data['brand']['website'] ?? '',
+    ] as $candUrl) {
+        $candUrl = trim((string)$candUrl);
+        if ($candUrl !== '' && $candUrl !== '--') {
+            if (!preg_match('#^https?://#i', $candUrl)) $candUrl = 'https://' . ltrim($candUrl, '/');
+            $pp_gw_return_url = $candUrl;
+            break;
+        }
+    }
+    if ($pp_gw_return_url === '') {
+        $pp_gw_return_url = rtrim((string)pp_site_address(), '/') . '/';
+    }
+
+    if (in_array($gateway_info['gateway']['slug'] ?? '', ['paystation', 'visamastercard-paystation', 'bkash-paystation', 'nagad-paystation', 'rocket-paystation', 'upay-paystation', 'pathaopay-paystation', 'tap-paystation', 'cellfin-paystation'], true) && !isset($_GET['pp_callback']) && ($_GET['preview_loader'] ?? '') !== '1' && ($_GET['preview_verify'] ?? '') !== '1' && !$pp_gw_is_expired) {
+        ob_start();
+        pp_gateway_render($_GET['gateway'] ?? '', $data);
+        $ppDirectOut = ob_get_clean();
+        if (preg_match('/location\.replace\(("(?:[^"\\\\]|\\\\.)*")\)/', $ppDirectOut, $m)) {
+            $ppTargetUrl = json_decode($m[1], true);
+            if (is_string($ppTargetUrl) && preg_match('#^https?://#i', $ppTargetUrl)) {
+                header('Location: ' . $ppTargetUrl, true, 302);
+                exit;
+            }
+        }
+    }
+
+    if ($pp_gw_is_expired) {
+        $expRef = htmlspecialchars((string)($data['transaction']['ref'] ?? ''), ENT_QUOTES, 'UTF-8');
+        $expBrand = htmlspecialchars((string)($data['brand']['name'] ?? 'Merchant'), ENT_QUOTES, 'UTF-8');
+        $expFav = htmlspecialchars((string)($data['brand']['favicon'] ?? ''), ENT_QUOTES, 'UTF-8');
+        http_response_code(410);
+?>
 <!DOCTYPE html>
 <html lang="en">
 <head>
     <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
+    <title>Session Expired - <?php echo $expBrand; ?></title>
+    <?php if ($expFav !== ''): ?><link rel="shortcut icon" href="<?php echo $expFav; ?>"><?php endif; ?>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap" rel="stylesheet">
+    <style>
+        * { box-sizing: border-box; margin: 0; padding: 0; }
+        body {
+            min-height: 100vh;
+            min-height: 100dvh;
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            padding: 20px;
+            background: #f1f5f9;
+            font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+            color: #0f172a;
+        }
+        .exp-card {
+            width: 100%;
+            max-width: 410px;
+            background: #ffffff;
+            border: 1px solid #e2e8f0;
+            border-radius: 22px;
+            padding: 34px 28px 28px;
+            text-align: center;
+            box-shadow: 0 20px 50px rgba(15, 23, 42, 0.08);
+        }
+        .exp-icon {
+            width: 60px;
+            height: 60px;
+            border-radius: 50%;
+            background: #fef2f2;
+            border: 6px solid #fff5f5;
+            color: #dc2626;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            margin-bottom: 16px;
+        }
+        .exp-title { font-size: 20px; font-weight: 700; color: #0f172a; margin-bottom: 8px; letter-spacing: -0.02em; }
+        .exp-desc { font-size: 13.5px; color: #64748b; line-height: 1.6; margin-bottom: 16px; }
+        .exp-ref {
+            display: inline-block;
+            padding: 5px 12px;
+            border-radius: 999px;
+            background: #f8fafc;
+            border: 1px solid #e2e8f0;
+            font-size: 12px;
+            font-weight: 600;
+            color: #475569;
+            font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+            margin-bottom: 22px;
+        }
+        .exp-btn {
+            display: block;
+            width: 100%;
+            height: 44px;
+            border: none;
+            border-radius: 12px;
+            background: linear-gradient(180deg, #3b82f6 0%, #2563eb 100%);
+            color: #ffffff;
+            font-size: 14px;
+            font-weight: 600;
+            cursor: pointer;
+            box-shadow: 0 6px 16px rgba(37, 99, 235, 0.25);
+            transition: transform 0.14s ease, box-shadow 0.14s ease;
+        }
+        .exp-btn:hover { transform: translateY(-1px); box-shadow: 0 8px 20px rgba(37, 99, 235, 0.32); }
+    </style>
+</head>
+<body>
+    <div class="exp-card">
+        <div class="exp-icon">
+            <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+        </div>
+        <h1 class="exp-title">Session Expired</h1>
+        <p class="exp-desc">This checkout session has expired after <?php echo (int)$pp_gw_expiry_min; ?> minute<?php echo $pp_gw_expiry_min === 1 ? '' : 's'; ?>. For your security, please start a new payment from <?php echo $expBrand; ?>.</p>
+        <?php if ($expRef !== ''): ?><div class="exp-ref">Ref: <?php echo $expRef; ?></div><?php endif; ?>
+        <button type="button" class="exp-btn" onclick="window.location.replace(<?php echo htmlspecialchars(json_encode($pp_gw_return_url), ENT_QUOTES, 'UTF-8'); ?>)">Return to Merchant</button>
+    </div>
+</body>
+</html>
+<?php
+        exit();
+    }
+?>
+
+<!DOCTYPE html>
+<html lang="<?= htmlspecialchars($data['brand']['locale']['language'] ?? ($_SESSION['ui_language'] ?? 'en'), ENT_QUOTES, 'UTF-8') ?>" dir="<?= pp_lang_dir($data['brand']['locale']['language'] ?? null) ?>">
+<head>
+    <?php if (function_exists('pp_browser_error_script')) { pp_browser_error_script('gateway'); } ?>
+    <meta charset="utf-8">
     <meta name="author" content="Softnio">
     <meta name="viewport" content="width=device-width, initial-scale=1, shrink-to-fit=no">
-    <title><?php echo $data['lang']['checkout']?> - <?php echo $data['brand']['name'];?></title>
-    <link rel="shortcut icon" href="<?php echo $data['brand']['favicon'];?>">
+    <title><?php echo htmlspecialchars((string)($data['lang']['checkout'] ?? 'Checkout'), ENT_QUOTES, 'UTF-8'); ?> - <?php echo htmlspecialchars((string)($data['brand']['name'] ?? ''), ENT_QUOTES, 'UTF-8'); ?></title>
+    <link rel="shortcut icon" href="<?php echo htmlspecialchars((string)($data['brand']['favicon'] ?? ''), ENT_QUOTES, 'UTF-8'); ?>">
     <?php
        echo pp_assets('head');
     ?>
+    <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Hind+Siliguri:wght@400;500;600;700&display=swap" rel="stylesheet">
 
     <style>
         .container{
@@ -136,7 +326,7 @@
 
         .bp-modal-content {
             position: relative;
-            background: #FFFFFF;
+            background: var(--pp-dark-surface, #FFFFFF);
             border-radius: 5px;
             padding: 10px;
             max-width: 95vw;
@@ -206,30 +396,25 @@
         $seoTitle = trim($data['options']['seo_title'] ?? '');
         $seoDesc  = trim($data['options']['seo_description'] ?? '');
         $seoKey   = trim($data['options']['seo_keywords'] ?? '');
-        $analyticsCode = trim($data['options']['analytics_code'] ?? '');
 
         if ($seoTitle !== '' && $seoTitle !== '--') {
-            echo '<title>' . htmlspecialchars($seoTitle) . '</title>' . PHP_EOL;
-            echo '<meta name="title" content="' . htmlspecialchars($seoTitle) . '">' . PHP_EOL;
-            echo '<meta property="og:title" content="' . htmlspecialchars($seoTitle) . '">' . PHP_EOL;
+            echo '<title>' . htmlspecialchars($seoTitle, ENT_QUOTES, 'UTF-8') . '</title>' . PHP_EOL;
+            echo '<meta name="title" content="' . htmlspecialchars($seoTitle, ENT_QUOTES, 'UTF-8') . '">' . PHP_EOL;
+            echo '<meta property="og:title" content="' . htmlspecialchars($seoTitle, ENT_QUOTES, 'UTF-8') . '">' . PHP_EOL;
         }
 
         if ($seoDesc !== '' && $seoDesc !== '--') {
-            echo '<meta name="description" content="' . htmlspecialchars($seoDesc) . '">' . PHP_EOL;
-            echo '<meta property="og:description" content="' . htmlspecialchars($seoDesc) . '">' . PHP_EOL;
+            echo '<meta name="description" content="' . htmlspecialchars($seoDesc, ENT_QUOTES, 'UTF-8') . '">' . PHP_EOL;
+            echo '<meta property="og:description" content="' . htmlspecialchars($seoDesc, ENT_QUOTES, 'UTF-8') . '">' . PHP_EOL;
         }
 
         if ($seoKey !== '' && $seoKey !== '--') {
-            echo '<meta name="keywords" content="' . htmlspecialchars($seoKey) . '">' . PHP_EOL;
+            echo '<meta name="keywords" content="' . htmlspecialchars($seoKey, ENT_QUOTES, 'UTF-8') . '">' . PHP_EOL;
         }
 
-        if ($analyticsCode !== '' && $analyticsCode !== '--') {
-            echo $analyticsCode;
-        }
-
-        $bgStyle = 'background-color:#f8f9fa;';
+        $bgStyle = 'background-color:var(--pp-dark-soft, #f8f9fa);';
         if (!empty($data['options']['enable_bg_image']) &&$data['options']['enable_bg_image'] === 'enabled' &&!empty($data['options']['background_image'])) {
-            $bgImage = $data['options']['background_image'];
+            $bgImage = pp_theme_safe_bg_url($data['options']['background_image']);
             $bgStyle = "
                 background-image: url('{$bgImage}');
                 background-size: cover;
@@ -239,49 +424,201 @@
             ";
         }
     ?>
+    <link rel="stylesheet" href="<?= htmlspecialchars(pp_site_address(), ENT_QUOTES, 'UTF-8') ?>assets/css/pp-dark-mode.css?v=1">
 </head>
-<body style="<?= $bgStyle ?>" loading="lazy">
-    <div class="container container-tight py-4">
-        <div class="card">
-          <div class="card-body">
-              <div class="d-flex align-items-center justify-content-between border rounded p-2">
-                  <div onclick="location.href='<?php echo pp_checkout_address();?>'" style="text-align: right; cursor: pointer; color: <?php echo $data['options']['primary_color'];?>"><svg xmlns="http://www.w3.org/2000/svg" style=" padding: 6px; background-color: <?php echo pp_hexToRgba($data['options']['primary_color'], 0.05)?>; border-radius: 100%; width: 32px; height: 32px; " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-arrow-left"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M5 12l14 0" /><path d="M5 12l6 6" /><path d="M5 12l6 -6" /></svg></div>
-                  <div class="btns-group d-flex gap-2">
-                      <div style="text-align: right; cursor: pointer; color: <?php echo $data['options']['primary_color'];?>" data-bs-target="#modal-language" data-bs-toggle="modal"><svg xmlns="http://www.w3.org/2000/svg" style=" padding: 6px; background-color: <?php echo pp_hexToRgba($data['options']['primary_color'], 0.05)?>; border-radius: 100%; width: 32px; height: 32px; " viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-language"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M9 6.371c0 4.418 -2.239 6.629 -5 6.629" /><path d="M4 6.371h7" /><path d="M5 9c0 2.144 2.252 3.908 6 4" /><path d="M12 20l4 -9l4 9" /><path d="M19.1 18h-6.2" /><path d="M6.694 3l.793 .582" /></svg></div>
-                  </div>
-              </div>
+<body style="<?= htmlspecialchars($bgStyle, ENT_QUOTES, 'UTF-8') ?>; font-family: 'Hind Siliguri', 'Inter', sans-serif;" loading="lazy">
+    <?php
+        $isApiRedirectGw = (($gateway_info['gateway']['gateway_type'] ?? '') === 'api')
+            && !in_array($gateway_info['gateway']['slug'] ?? '', ['binance-personal', 'bybit-personal', 'nowpayments'], true);
+        $gwPrimaryColor = $gateway_info['gateway']['primary_color'] ?? '#2563eb';
+        $gwDisplayTitle = $gateway_info['gateway']['name'] ?? 'Payment Gateway';
+        $gwLogoUrl = $gateway_info['gateway']['logo'] ?? '';
+        $isPreviewVerify = ($_GET['preview_verify'] ?? '') === '1';
+        $isCallbackPhase = isset($_GET['pp_callback']) || $isPreviewVerify;
+    ?>
+    <?php if ($isApiRedirectGw): ?>
+        <style>
+            html, body {
+                margin: 0 !important;
+                padding: 0 !important;
+                background: var(--pp-dark-bg, #ffffff) !important;
+                background-image: none !important;
+                min-height: 100vh !important;
+                min-height: 100dvh !important;
+                display: flex !important;
+                flex-direction: column !important;
+                align-items: center !important;
+                justify-content: center !important;
+                font-family: 'Inter', 'Hind Siliguri', sans-serif !important;
+            }
+            .loading-123412341234 { display: none !important; }
+            .pp-api-loader-card {
+                display: flex;
+                flex-direction: column;
+                align-items: center;
+                justify-content: center;
+                text-align: center;
+                padding: 24px 20px;
+                max-width: 360px;
+                width: 100%;
+                box-sizing: border-box;
+                animation: ppApiFadeIn 0.18s ease-out;
+            }
+            .pp-api-lucide-spin {
+                width: 34px;
+                height: 34px;
+                color: var(--pp-dark-ink, #18181b);
+                margin-bottom: 16px;
+                animation: ppApiSpin 1s linear infinite;
+            }
+            .pp-api-loader-title {
+                font-size: 16px;
+                font-weight: 600;
+                letter-spacing: -0.015em;
+                color: var(--pp-dark-ink, #09090b);
+                margin: 0 0 6px;
+            }
+            .pp-api-loader-sub {
+                font-size: 13.5px;
+                font-weight: 400;
+                color: var(--pp-dark-muted, #71717a);
+                margin: 0;
+                line-height: 1.5;
+            }
+            @keyframes ppApiFadeIn {
+                from { opacity: 0; transform: translateY(4px); }
+                to { opacity: 1; transform: translateY(0); }
+            }
+            @keyframes ppApiSpin { to { transform: rotate(360deg); } }
+            .pp-api-output {
+                width: calc(100% - 32px);
+                max-width: 420px;
+                margin: 16px auto 0;
+            }
+            .pp-api-output:empty { display: none; }
+        </style>
+        <div id="pp-api-loader-card" class="pp-api-loader-card" role="status" aria-live="polite">
+            <svg class="pp-api-lucide-spin" xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 2v4"/>
+                <path d="m16.2 7.8 2.9-2.9"/>
+                <path d="M18 12h4"/>
+                <path d="m16.2 16.2 2.9 2.9"/>
+                <path d="M12 18v4"/>
+                <path d="m4.9 19.1 2.9-2.9"/>
+                <path d="M2 12h4"/>
+                <path d="m4.9 4.9 2.9 2.9"/>
+            </svg>
+            <div class="pp-api-loader-title"><?= $isCallbackPhase ? 'Verifying payment...' : 'Redirecting to ' . htmlspecialchars($gwDisplayTitle, ENT_QUOTES, 'UTF-8') . '...' ?></div>
+            <div class="pp-api-loader-sub"><?= $isCallbackPhase ? 'Please wait while we confirm your transaction.' : 'Securing your checkout session. Do not close this window.' ?></div>
+        </div>
+        <div class="pp-api-output" id="pp-api-output">
+            <?php
+                if (!$isPreviewVerify) {
+                    if (function_exists('ob_flush')) { @ob_flush(); }
+                    if (function_exists('flush')) { @flush(); }
+                    pp_gateway_render($_GET['gateway'] ?? '', $data);
+                }
+            ?>
+        </div>
+        <script>
+            (function(){
+                var out = document.getElementById('pp-api-output');
+                var card = document.getElementById('pp-api-loader-card');
+                if (out && card && out.querySelector('.alert, .alert-danger, .alert-warning, .alert-info')) {
+                    card.style.display = 'none';
+                }
+            })();
+        </script>
+    <?php elseif ($gateway_info['gateway']['tab'] == 'mfs'): ?>
+        <style>
+            
+            html, body {
+                margin: 0 !important;
+                padding: 0 !important;
+                background: var(--pp-dark-raised, #e8e8e8) !important;
+                background-color: var(--pp-dark-raised, #e8e8e8) !important;
+                background-image: none !important;
+                min-height: 100vh !important;
+                overflow-x: hidden;
+                overflow-y: auto;
+                -webkit-overflow-scrolling: touch;
+                box-sizing: border-box;
+            }
+        </style>
+        <?php pp_gateway_render($_GET['gateway'] ?? '', $data); ?>
+    <?php else: ?>
+        <style>
+            html {
+                height: auto !important;
+                overflow-y: auto !important;
+            }
+            body {
+                background-color: var(--pp-dark-soft, #f4f6f8) !important;
+                display: block !important;
+                height: auto !important;
+                min-height: 100vh;
+                margin: 0 !important;
+                padding: 28px 15px 24px !important;
+                box-sizing: border-box;
+                overflow-x: clip !important;
+                overflow-y: visible !important;
+            }
+            .zini-gateway-card {
+                max-width: 500px;
+                width: 100%;
+                background: var(--pp-dark-surface, #fff);
+                border-radius: 12px;
+                box-shadow: 0 4px 16px rgba(0,0,0,0.06);
+                margin: 0 auto;
+                padding: 20px 20px 16px;
+            }
+        </style>
+        <div class="zini-gateway-card">
+            <div class="d-flex align-items-center mb-1" style="padding: 0 5px; margin-bottom: 15px;">
+                <div onclick="location.replace('<?php echo htmlspecialchars(strtok((string)pp_checkout_address(), '?'), ENT_QUOTES, 'UTF-8'); ?>');" style="cursor: pointer; color: var(--pp-dark-muted, #555); transition: 0.2s;" onmouseover="this.style.color='var(--pp-dark-ink, #000)'" onmouseout="this.style.color='var(--pp-dark-muted, #555)'">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M5 12l14 0" /><path d="M5 12l6 6" /><path d="M5 12l6 -6" /></svg>
+                </div>
+            </div>
 
-              <center>
-                  <img src="<?php echo $gateway_info['gateway']['logo'];?>" alt="" class="company-logo">
-              </center>
+            <?php if ($gateway_info['gateway']['tab'] != 'bank'): ?>
+            <center>
+                <?php 
+                $g_logo = $gateway_info['gateway']['logo'];
+                if (isset($gateway_info['gateway']['slug']) && strpos(strtolower($gateway_info['gateway']['slug']), 'bkash') !== false) {
+                    $g_logo = pp_site_address() . 'assets/images/bkash.png';
+                }
+                ?>
+                <img src="<?php echo htmlspecialchars((string)$g_logo, ENT_QUOTES, 'UTF-8'); ?>" alt="" class="company-logo" style="margin-bottom: 20px;">
+            </center>
+            <?php endif; ?>
 
-              <?php
-                 pp_gateway_render($_GET['gateway'] ?? '', $data);
-              ?>
-          </div>
+            <?php
+                pp_gateway_render($_GET['gateway'] ?? '', $data);
+            ?>
+
+            <center class="footer-branding" style="margin-top: 14px; font-size: 12px; color: var(--pp-dark-muted, #888);"><?php echo htmlspecialchars((string)($data['options']['watermark_text'] ?? ''), ENT_QUOTES, 'UTF-8'); ?></center>
         </div>
 
-        <center class="footer-branding" style="margin-top: 20px;"><?php echo $data['options']['watermark_text'];?></center>
-    </div>
+    <?php endif; ?>
 
     <div class="modal fade" id="modal-language" data-bs-keyboard="false" tabindex="-1" aria-labelledby="scrollableLabel" aria-hidden="true">
         <div class="modal-dialog modal-dialog-top">
             <div class="modal-content">
                 <div class="modal-header">
-                    <h5 class="modal-title" id="scrollableLabel"><?php echo $data['lang']['select_language']?></h5> 
+                    <h5 class="modal-title" id="scrollableLabel"><?php echo htmlspecialchars((string)($data['lang']['select_language'] ?? ''), ENT_QUOTES, 'UTF-8'); ?></h5> 
                     <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="Close"></button>
                 </div>
                 <div class="modal-body"> 
                     <div class="form-group mt-1">
-                        <label for="" class="form-label"><?php echo $data['lang']['language']?> <span class="text-danger">*</span></label>
+                        <label for="" class="form-label"><?php echo htmlspecialchars((string)($data['lang']['language'] ?? ''), ENT_QUOTES, 'UTF-8'); ?> <span class="text-danger">*</span></label>
                         <div class="form-control-wrap">
                             <select class="form-select" id="model-languages" onchange="hitLanguage()">
-                                <option value="" selected><?php echo $data['lang']['select_a_language']?></option>
+                                <option value="" selected><?php echo htmlspecialchars((string)($data['lang']['select_a_language'] ?? ''), ENT_QUOTES, 'UTF-8'); ?></option>
                                 <?php
-                                    foreach ($gateway_info['supported_languages'] as $code => $language) {
+                                    foreach ($gateway_info['supported_languages'] ?? [] as $code => $language) {
                                 ?>
-                                            <option value="<?= htmlspecialchars($code) ?>">
-                                                <?= htmlspecialchars($language) ?>
+                                            <option value="<?= htmlspecialchars((string)$code, ENT_QUOTES, 'UTF-8') ?>">
+                                                <?= htmlspecialchars((string)$language, ENT_QUOTES, 'UTF-8') ?>
                                             </option>
                                 <?php
                                     }
@@ -291,7 +628,7 @@
                     </div>
                 </div>
                 <div class="modal-footer">
-                    <button type="button" class="btn me-auto" data-bs-dismiss="modal"><?php echo $data['lang']['close']?></button>
+                    <button type="button" class="btn me-auto" data-bs-dismiss="modal"><?php echo htmlspecialchars((string)($data['lang']['close'] ?? ''), ENT_QUOTES, 'UTF-8'); ?></button>
                 </div>
             </div>
         </div>
@@ -302,54 +639,28 @@
     ?>
 
     <script data-cfasync="false">
-        function copy_value(content){
-            if (!content) {
-                // Show error if URL is empty
-                createToast({
-                    title: 'Error!',
-                    description: 'No content provided to copy.',
-                    svg: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#d63939" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-exclamation-circle"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /><path d="M12 9v4" /><path d="M12 16v.01" /></svg>`,
-                    timeout: 6000,
-                    top: 20
-                });
-                return;
-            }
-
-            // Use the Clipboard API
-            navigator.clipboard.writeText(content).then(() => {
-                // Success toast
-                createToast({
-                    title: 'Copied Successfully',
-                    description: 'The content has been copied to your clipboard.',
-                    svg: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#5f38f9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-circle-check"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /><path d="M9 12l2 2l4 -4" /></svg>`,
-                    timeout: 4000,
-                    top: 20
-                });
-            }).catch((err) => {
-                // Error toast
-                createToast({
-                    title: 'Failed!',
-                    description: 'Unable to copy the content. Please try manually.',
-                    svg: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#d63939" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-exclamation-circle"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /><path d="M12 9v4" /><path d="M12 16v.01" /></svg>`,
-                    timeout: 6000,
-                    top: 20
-                });
-                console.error('Clipboard error:', err);
-            });
-        }
+        var ppLang = {
+            copied:        <?php echo json_encode((string)($data['lang']['copied_successfully'] ?? ''), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>,
+            copiedDesc:    <?php echo json_encode((string)($data['lang']['copy_content_copied'] ?? ''), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>,
+            copyFailed:    <?php echo json_encode((string)($data['lang']['copy_failed'] ?? ''), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>,
+            copyFailedDesc:<?php echo json_encode((string)($data['lang']['copy_failed_text'] ?? ''), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>,
+            noContent:     <?php echo json_encode((string)($data['lang']['copy_no_content'] ?? ''), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>,
+            somethingWrong:<?php echo json_encode((string)($data['lang']['something_wrong'] ?? ''), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>,
+            supportText:   <?php echo json_encode((string)($data['lang']['support_contact_text'] ?? ''), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>,
+        };
 
         function failed(title, message){
             createToast({
                 title: title,
                 description: message,
                 svg: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#d63939" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-exclamation-circle"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /><path d="M12 9v4" /><path d="M12 16v.01" /></svg>`,
-                timeout: 6000,
+                timeout: 1500,
                 top: 20
             });
         }
 
         function success(){
-            location.href = "<?php echo pp_checkout_address();?>";
+            location.href = <?php echo json_encode((string)pp_checkout_address(), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
         }
 
         document.addEventListener('DOMContentLoaded', function() {
@@ -381,7 +692,7 @@
                     Object.values(rows).forEach(r => r.style.display = 'none');
 
                     // Show selected row if it exists
-                    if (rows[tab]) rows[tab].style.display = 'flex';
+                    if (rows[tab]) rows[tab].style.display = rows[tab].classList.contains('row') ? 'flex' : 'block';
                 });
             });
 
@@ -395,48 +706,228 @@
             var language = document.querySelector("#model-languages").value;
 
             if(language !== ""){
-                location.href = '<?php echo pp_checkout_address().'?gateway='.$_GET['gateway'];?>&lang='+language;
+                location.href = <?php echo json_encode(pp_checkout_address().'?gateway='.urlencode((string)($_GET['gateway'] ?? '')).'&lang=', JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>+language;
             }
         }
 
         $(document).ready(function() {
-            $('#form').on('submit', function(e) {
-                e.preventDefault(); // prevent default form submission
-
-                var formData = $(this).serialize(); // serialize all form inputs
-
-                document.querySelector("#payButton").innerHTML = '<div class="spinner-border spinner-border-sm" role="status"><span class="visually-hidden">Loading...</span></div>';
-
-                $.ajax({
-                    url: '<?php echo pp_site_address(); ?>',
-                    type: 'POST',
-                    dataType: 'json',
-                    data: formData, // send all form data
-                    success: function(data) {
-                        document.querySelector("#payButton").innerHTML = '<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-credit-card"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M3 8a3 3 0 0 1 3 -3h12a3 3 0 0 1 3 3v8a3 3 0 0 1 -3 3h-12a3 3 0 0 1 -3 -3l0 -8" /><path d="M3 10l18 0" /><path d="M7 15l.01 0" /><path d="M11 15l2 0" /></svg> <?php echo $data['lang']['pay_now']?>';
-
-                        if (data.status == "true") {
-                            location.href = data.redirect;
-                        } else {
-                            createToast({
-                                title: data.title,
-                                description: data.message,
-                                svg: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#d63939" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-exclamation-circle"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /><path d="M12 9v4" /><path d="M12 16v.01" /></svg>`,
-                                timeout: 6000
-                            });
-                        }
-                    },
-                    error: function(xhr, status, error) {
-                        createToast({
-                            title: 'Something Wrong!',
-                            description: 'For further assistance, please contact our support team.',
-                            svg: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#d63939" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-exclamation-circle"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /><path d="M12 9v4" /><path d="M12 16v.01" /></svg>`,
-                            timeout: 6000
-                        });
-                    }
-                });
-            });
+            // Form submission is now handled dynamically by pp-functions.php 
+            // to support the new payment workflow and direct redirect.
         });
     </script>
+    
+    <style>
+        @keyframes ppCancelPop {
+            from { opacity: 0; transform: translateY(8px) scale(0.96); }
+            to { opacity: 1; transform: translateY(0) scale(1); }
+        }
+        #zini-cancel-modal-overlay {
+            display: none;
+            position: fixed;
+            inset: 0;
+            background: rgba(15, 23, 42, 0.56);
+            z-index: 9999;
+            align-items: center;
+            justify-content: center;
+            padding: 16px;
+            backdrop-filter: blur(6px);
+            -webkit-backdrop-filter: blur(6px);
+        }
+        #zini-cancel-modal {
+            position: relative;
+            background: var(--pp-dark-surface, #ffffff);
+            border: 1px solid var(--pp-dark-line, rgba(15, 23, 42, 0.08));
+            border-radius: 16px;
+            width: 100%;
+            max-width: 376px;
+            padding: 28px 24px 22px;
+            text-align: center;
+            box-shadow: 0 24px 60px rgba(15, 23, 42, 0.24), 0 4px 16px rgba(15, 23, 42, 0.08);
+            font-family: 'Inter', 'Hind Siliguri', sans-serif;
+            animation: ppCancelPop 0.18s cubic-bezier(0.16, 1, 0.3, 1);
+            box-sizing: border-box;
+        }
+        .pp-cm-close {
+            position: absolute;
+            top: 14px;
+            right: 14px;
+            width: 30px;
+            height: 30px;
+            border-radius: 8px;
+            border: none;
+            background: transparent;
+            color: var(--pp-dark-muted, #94a3b8);
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            transition: background 0.15s ease, color 0.15s ease;
+        }
+        .pp-cm-close:hover {
+            background: var(--pp-dark-soft, #f1f5f9);
+            color: var(--pp-dark-ink, #0f172a);
+        }
+        .pp-cm-icon {
+            width: 52px;
+            height: 52px;
+            margin: 0 auto 16px;
+            border-radius: 50%;
+            background: var(--pp-dark-red-bg, #fef2f2);
+            box-shadow: 0 0 0 7px rgba(239, 68, 68, 0.08);
+            display: flex;
+            align-items: center;
+            justify-content: center;
+            color: #dc2626;
+        }
+        .pp-cm-icon.solid {
+            background: #dc2626;
+            color: #ffffff;
+        }
+        .pp-cm-title {
+            margin: 0 0 8px;
+            font-size: 18px;
+            font-weight: 700;
+            letter-spacing: -0.02em;
+            color: var(--pp-dark-ink, #0f172a);
+        }
+        .pp-cm-desc {
+            margin: 0 auto 22px;
+            max-width: 290px;
+            font-size: 13.5px;
+            line-height: 1.55;
+            color: var(--pp-dark-muted, #64748b);
+        }
+        .pp-cm-actions {
+            display: flex;
+            gap: 10px;
+            padding-top: 16px;
+            border-top: 1px solid var(--pp-dark-line, #f1f5f9);
+        }
+        .pp-cm-btn {
+            flex: 1;
+            height: 42px;
+            border-radius: 10px;
+            font-size: 13.5px;
+            font-weight: 600;
+            cursor: pointer;
+            transition: all 0.15s ease;
+            font-family: inherit;
+        }
+        .pp-cm-btn-back {
+            background: var(--pp-dark-surface, #ffffff);
+            color: var(--pp-dark-ink, #334155);
+            border: 1px solid var(--pp-dark-line-strong, #e2e8f0);
+        }
+        .pp-cm-btn-back:hover {
+            background: var(--pp-dark-soft, #f8fafc);
+            border-color: var(--pp-dark-line-strong, #cbd5e1);
+        }
+        .pp-cm-btn-danger {
+            background: #dc2626;
+            color: #ffffff;
+            border: 1px solid #dc2626;
+            box-shadow: 0 4px 12px rgba(220, 38, 38, 0.25);
+        }
+        .pp-cm-btn-danger:hover {
+            background: #b91c1c;
+            border-color: #b91c1c;
+        }
+    </style>
+
+    <div id="zini-cancel-modal-overlay" onclick="if(event.target===this) closeCancelModal();">
+        <div id="zini-cancel-modal">
+            <button type="button" class="pp-cm-close" onclick="closeCancelModal()" aria-label="Close">
+                <svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
+            </button>
+            <div id="zini-cancel-step1">
+                <div class="pp-cm-icon">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M12 9v4"/><path d="M12 17h.01"/><path d="M10.29 3.86L1.82 18a2 2 0 0 0 1.71 3h16.94a2 2 0 0 0 1.71-3L13.71 3.86a2 2 0 0 0-3.42 0z"/></svg>
+                </div>
+                <h3 class="pp-cm-title">Cancel Payment?</h3>
+                <p class="pp-cm-desc">Are you sure you want to cancel this payment? You can choose another payment method.</p>
+                <div class="pp-cm-actions">
+                    <button type="button" class="pp-cm-btn pp-cm-btn-back" onclick="closeCancelModal()">Go Back</button>
+                    <button type="button" class="pp-cm-btn pp-cm-btn-danger" onclick="processCancel()">Yes, Cancel</button>
+                </div>
+            </div>
+
+            <div id="zini-cancel-step2" style="display:none;">
+                <div class="pp-cm-icon solid">
+                    <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"><path d="M18 6L6 18"/><path d="M6 6l12 12"/></svg>
+                </div>
+                <h3 class="pp-cm-title">Payment Canceled</h3>
+                <p class="pp-cm-desc" style="margin-bottom:18px;">Your payment process has been canceled.</p>
+                <div style="margin-top:16px;">
+                    <div style="font-size:12px; font-weight:500; color:var(--pp-dark-muted, #64748b); margin-bottom:8px;">Redirecting in <span id="zini-cancel-timer">4</span> seconds...</div>
+                    <div style="width:100%; height:5px; background:var(--pp-dark-soft, #f1f5f9); border-radius:999px; overflow:hidden;">
+                        <div id="zini-cancel-progress" style="width:0%; height:100%; background:linear-gradient(90deg, #ef4444, #dc2626); transition:width 1s linear; border-radius:999px;"></div>
+                    </div>
+                </div>
+            </div>
+        </div>
+    </div>
+    <script>
+        let cancelIsInstant = false;
+        function showCancelModal(instant = false) {
+            cancelIsInstant = instant;
+            document.getElementById('zini-cancel-modal-overlay').style.display = 'flex';
+        }
+        function closeCancelModal() {
+            document.getElementById('zini-cancel-modal-overlay').style.display = 'none';
+        }
+        function processCancel() {
+            if (cancelIsInstant) {
+                if (window.history.length > 1) {
+                    location.replace('<?php echo htmlspecialchars(strtok((string)pp_checkout_address(), '?'), ENT_QUOTES, 'UTF-8'); ?>');
+                } else {
+                    location.replace(<?php echo json_encode((string)pp_checkout_address(), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>);
+                }
+                return;
+            }
+            document.getElementById('zini-cancel-step1').style.display = 'none';
+            document.getElementById('zini-cancel-step2').style.display = 'block';
+            
+            let timeLeft = 4;
+            const timerEl = document.getElementById('zini-cancel-timer');
+            const progressEl = document.getElementById('zini-cancel-progress');
+            
+            setTimeout(() => { progressEl.style.width = '25%'; }, 50);
+            
+            const interval = setInterval(() => {
+                timeLeft--;
+                timerEl.innerText = timeLeft;
+                progressEl.style.width = ((4 - timeLeft) * 25 + 25) + '%';
+                
+                if (timeLeft <= 0) {
+                    clearInterval(interval);
+                    location.href = <?php echo json_encode((string)pp_checkout_address(), JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
+                }
+            }, 1000);
+        }
+    </script>
+    <?php if (!empty($pp_gw_expiry_min) && $pp_gw_remaining_sec > 0): ?>
+    <div id="pp-gw-expired-overlay" style="display:none;position:fixed;inset:0;z-index:99999;background:rgba(15,23,42,0.58);backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px);align-items:center;justify-content:center;padding:20px;">
+        <div style="width:100%;max-width:390px;background:#ffffff;border-radius:20px;padding:30px 26px 24px;text-align:center;box-shadow:0 24px 60px rgba(15,23,42,0.28);font-family:'Inter',sans-serif;">
+            <div style="width:54px;height:54px;border-radius:50%;background:#fef2f2;color:#dc2626;display:inline-flex;align-items:center;justify-content:center;margin-bottom:14px;">
+                <svg width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><polyline points="12 7 12 12 15 15"/></svg>
+            </div>
+            <h3 style="margin:0 0 8px;font-size:19px;font-weight:700;color:#0f172a;">Session Expired</h3>
+            <p style="margin:0 0 20px;font-size:13.5px;color:#64748b;line-height:1.55;">This checkout session has expired after <?php echo (int)$pp_gw_expiry_min; ?> minute<?php echo $pp_gw_expiry_min === 1 ? '' : 's'; ?>. Please start a new payment from the merchant page.</p>
+            <button type="button" onclick="window.location.replace(<?php echo htmlspecialchars(json_encode($pp_gw_return_url), ENT_QUOTES, 'UTF-8'); ?>)" style="width:100%;height:42px;border:none;border-radius:11px;background:#2563eb;color:#ffffff;font-size:14px;font-weight:600;cursor:pointer;">Return to Merchant</button>
+        </div>
+    </div>
+    <script>
+    (function() {
+        var expDeadline = Date.now() + (<?php echo (int)$pp_gw_remaining_sec; ?> * 1000);
+        var t = setInterval(function() {
+            if (Date.now() >= expDeadline) {
+                clearInterval(t);
+                var ov = document.getElementById('pp-gw-expired-overlay');
+                if (ov) ov.style.display = 'flex';
+            }
+        }, 2000);
+    })();
+    </script>
+    <?php endif; ?>
 </body>
 </html>

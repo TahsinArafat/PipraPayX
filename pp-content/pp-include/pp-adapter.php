@@ -246,6 +246,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
     $site_url = pp_site_url('fulldomain').'/'.$directory;
 
     if(isset($_GET['logout'])){
+        try {
+            if (file_exists(__DIR__.'/../../pp-config.php')) {
+                ppEndCurrentLoginSession((string) (getCookie('pp_admin') ?? getCookie('pp_2fa') ?? ''));
+            }
+        } catch (Throwable $error) {
+            error_log('Could not expire login session: ' . $error->getMessage());
+        }
         logoutCookie();
 ?>
         <script>
@@ -270,7 +277,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
             $params = [ ':cookie' => $pp_admin, ':status' => 'active' ];
 
             $global_cookie_response = json_decode(getData($db_prefix.'browser_log', 'WHERE cookie= :cookie AND status= :status', '* FROM', $params), true);
-            if($global_cookie_response['status'] == true){
+            if($global_cookie_response['status'] == true
+                && empty(($loginSessionMeta = ppLoginSessionMeta((int)$global_cookie_response['response'][0]['id']))['pending'])){
                 $params = [ ':a_id' => $global_cookie_response['response'][0]['a_id'] ];
 
                 $global_user_response = json_decode(getData($db_prefix.'admin', 'WHERE a_id= :a_id', '* FROM', $params), true);
@@ -331,7 +339,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                 $params = [ ':cookie' => getCookie('pp_2fa'), ':status' => 'active' ];
 
                 $global_cookie_response = json_decode(getData($db_prefix.'browser_log', 'WHERE cookie= :cookie AND status= :status', '* FROM', $params), true);
-                if($global_cookie_response['status'] == true){
+                if($global_cookie_response['status'] == true
+                    && (!($pendingSessionMeta = ppLoginSessionMeta((int)$global_cookie_response['response'][0]['id'])) || !empty($pendingSessionMeta['pending']))){
                     $params = [ ':a_id' => $global_cookie_response['response'][0]['a_id'], ':2fa_status' => 'enable' ];
 
                     $global_user_response = json_decode(getData($db_prefix.'admin', 'WHERE a_id= :a_id AND 2fa_status= :2fa_status', '* FROM', $params), true);
@@ -390,6 +399,17 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
     }
 
     if($global_user_login == true){
+        // Track activity for the login-sessions view. ppMarkLoginSessionSeen
+        // throttles itself to one write per five minutes, so this is cheap on
+        // every authenticated request.
+        if (!empty($pp_admin) && ($global_user_response['response'][0]['status'] ?? '') === 'active' && !empty($global_cookie_response['response'][0]['id'])) {
+            try {
+                ppMarkLoginSessionSeen($global_cookie_response['response'][0], $loginSessionMeta ?? []);
+            } catch (Throwable $error) {
+                error_log('Could not update session activity: ' . $error->getMessage());
+            }
+        }
+
         $global_brand_currency_code = $global_response_brand['response'][0]['currency_code'];
         $global_brand_currency_symbol = $global_response_brand['response'][0]['currency_code'];
         $global_brand_currency_rate = 1;
@@ -442,6 +462,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
             //$_SESSION['csrf_token'] = bin2hex(random_bytes(32));
             $new_csrf_token = $_SESSION['csrf_token'];
 
+            // Handlers that report their affected-row count with
+            // ppAdminAuditWriteResult() need this state to exist; without it the
+            // call is a silent no-op and the audit entry is skipped.
+            if ($global_user_login && is_string($action) && isset(PP_ADMIN_AUDIT_ACTIONS[$action])) {
+                $ppAdminAuditWriteState = ['changed' => 0, 'failed' => false];
+            }
+
             if(isset($_POST['my-two-step-verify-code'])){
                 $auth_code = $_POST['my-two-step-verify-code'] ?? '';
 
@@ -489,7 +516,6 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                         if (password_verify($password, $response['response'][0]['password'])) {
                             if ($response['response'][0]['status'] == "active") {
                                 $cookie = bin2hex(random_bytes(16));
-                                $userInfo = getUserDeviceInfo();
 
                                 $params = [ ':a_id' => $response['response'][0]['a_id'], ':status' => 'active' ];
 
@@ -522,10 +548,7 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                     updateData($db_prefix.'admin', $columns, $values, $condition);
                                 }
 
-                                $columns = ['a_id', 'cookie', 'browser', 'device', 'ip', 'created_date', 'updated_date'];
-                                $values = [$response['response'][0]['a_id'], $cookie, $userInfo['browser'], $userInfo['device'], $userInfo['ip_address'], getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                insertData($db_prefix.'browser_log', $columns, $values);
+                                ppRegisterLoginSession((string) $response['response'][0]['a_id'], $cookie, $response['response'][0]['2fa_status'] === 'enable');
 
                                 echo json_encode(['status' => "true", 'target' => $target, 'session_token' => $cookie, 'csrf_token' => $new_csrf_token]);
                             }else{
@@ -535,7 +558,6 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                             if (password_verify($password, $response['response'][0]['temp_password'])) {
                                 if ($response['response'][0]['status'] == "active") {
                                     $cookie = bin2hex(random_bytes(16));
-                                    $userInfo = getUserDeviceInfo();
 
                                     $params = [ ':a_id' => $response['response'][0]['a_id'], ':status' => 'active' ];
 
@@ -568,10 +590,7 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                         updateData($db_prefix.'admin', $columns, $values, $condition);
                                     }
 
-                                    $columns = ['a_id', 'cookie', 'browser', 'device', 'ip', 'created_date', 'updated_date'];
-                                    $values = [$response['response'][0]['a_id'], $cookie, $userInfo['browser'], $userInfo['device'], $userInfo['ip_address'], getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                    insertData($db_prefix.'browser_log', $columns, $values);
+                                    ppRegisterLoginSession((string) $response['response'][0]['a_id'], $cookie, $response['response'][0]['2fa_status'] === 'enable');
 
                                     echo json_encode(['status' => "true", 'target' => $target, 'session_token' => $cookie, 'csrf_token' => $new_csrf_token]);
                                 }else{
@@ -610,6 +629,11 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                             $check = $ga->verifyCode($response['response'][0]['2fa_secret'], $code_one.$code_two.$code_three.$code_four.$code_five.$code_six, 2);
 
                             if ($check) {
+                                if (!ppCompleteLoginSession($global_cookie_response['response'][0])) {
+                                    echo json_encode(['status' => "false", 'title' => 'Session ended', 'message' => 'Sign in again to continue.', 'csrf_token' => $new_csrf_token]);
+                                    exit;
+                                }
+
                                 logoutCookie();
 
                                 setsCookie('pp_brand', $global_response_brand['response'][0]['brand_id']);
@@ -780,11 +804,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                             exit();
                         }
 
-                        $columns = ['status', 'updated_date'];
-                        $values = ['expired', getCurrentDatetime('Y-m-d H:i:s')];
-                        $condition = "a_id = '".$global_user_response['response'][0]['a_id']."' AND cookie NOT IN ('".$pp_admin."')";
-
-                        updateData($db_prefix.'browser_log', $columns, $values, $condition);
+                        $endedSessions = ppEndOtherLoginSessions((string) $global_user_response['response'][0]['a_id'], (string) (getCookie('pp_admin') ?? ''));
+                        ppAdminAuditWriteResult($endedSessions);
 
                         echo json_encode(['status' => 'true', 'title' => 'Logged Out Successfully', 'message' => 'You have been logged out of all other browser sessions.', 'csrf_token' => $new_csrf_token]);
                     }
@@ -834,6 +855,77 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                 }else{
                     echo json_encode(['status' => 'false', 'title' => 'Request Failed', 'message' => 'Invalid request' , 'csrf_token' => $new_csrf_token]);
                 }
+            }
+
+            if ($action === 'admin-audit-list') {
+                require_once __DIR__ . '/pp-admin-audit.php';
+
+                $auditActor = $global_user_response['response'][0] ?? [];
+                $auditResult = ['status' => 'false', 'csrf_token' => $new_csrf_token];
+
+                if (!$global_user_login || empty($auditActor['a_id']) || ($auditActor['status'] ?? '') !== 'active') {
+                    $auditResult['message'] = 'Sign in to view activity.';
+                } else {
+                    try {
+                        $auditTimezone = (string) ($global_response_brand['response'][0]['timezone'] ?? 'Asia/Dhaka');
+                        $auditResult += ppAdminAuditList($auditActor, $_POST, $auditTimezone);
+                        $auditResult['status'] = 'true';
+                    } catch (InvalidArgumentException $error) {
+                        $auditResult['message'] = $error->getMessage();
+                    } catch (Throwable $error) {
+                        error_log('Admin audit list failed: ' . $error->getMessage());
+                        $auditResult['message'] = 'Could not load activities.';
+                    }
+                }
+
+                echo json_encode($auditResult, JSON_INVALID_UTF8_SUBSTITUTE);
+                exit;
+            }
+
+            if ($action === 'activities-sign-out-session' || ($action == "activities-list" && isset($_POST['limit']))) {
+                $result = ['status' => 'false', 'csrf_token' => $new_csrf_token];
+                $sessionCookie = (string) (getCookie('pp_admin') ?? '');
+
+                if (!$global_user_login || $sessionCookie === '' || ($global_user_response['response'][0]['status'] ?? '') !== 'active') {
+                    $result['message'] = 'Sign in again to manage your sessions.';
+                } else {
+                    $account = (string) $global_user_response['response'][0]['a_id'];
+
+                    try {
+                        if ($action == "activities-list") {
+                            $timezone = (string) ($global_response_brand['response'][0]['timezone'] ?? 'Asia/Dhaka');
+                            if ($timezone === '' || $timezone === '--') {
+                                $timezone = 'Asia/Dhaka';
+                            }
+
+                            $result += ppListLoginSessions($account, $sessionCookie, $_POST, $timezone);
+                            $result['status'] = 'true';
+                        } elseif (!empty($pp_demo_mode)) {
+                            $result['message'] = 'Session sign-out is disabled in the demo.';
+                        } elseif (!$global_two_fector_validate) {
+                            $result['message'] = 'Confirm your identity to sign out other sessions.';
+                        } else {
+                            $target = $_POST['session'] ?? '';
+                            $id = $target === 'other' ? null : filter_var($target, FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
+                            if ($id === false) throw new InvalidArgumentException('Select a valid session.');
+
+                            $ended = ppEndOtherLoginSessions($account, $sessionCookie, $id);
+                            ppAdminAuditWriteResult($ended);
+                            $result['status'] = $ended || $id === null ? 'true' : 'false';
+                            $result['message'] = $ended
+                                ? ($ended === 1 ? 'Session signed out.' : "$ended sessions signed out.")
+                                : ($id === null ? 'There are no other sessions to sign out.' : 'This session is already signed out or unavailable.');
+                        }
+                    } catch (InvalidArgumentException $error) {
+                        $result['message'] = $error->getMessage();
+                    } catch (Throwable $error) {
+                        error_log('Login sessions: ' . $error->getMessage());
+                        $result['message'] = 'Could not complete the session request. Try again.';
+                    }
+                }
+
+                echo ppAdminAuditJson($result, JSON_INVALID_UTF8_SUBSTITUTE);
+                exit;
             }
 
             if($action == "activities-list"){
@@ -2988,7 +3080,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                     $search_input = escape_string($_POST['search_input'] ?? '');
                     $show_limit = escape_string($_POST['show_limit'] ?? 5);
 
-                    $tabType = escape_string($_POST['tabType'] ?? '');
+                    $tabType = escape_string($_POST['tabType'] ?? 'all');
+
+                    // An omitted or empty tab means no status filter. Without
+                    // this the guard below adds status = '' and matches nothing.
+                    if ($tabType === '' || $tabType === '--') {
+                        $tabType = 'all';
+                    }
 
                     /* Filters */
                     $filter_status = escape_string($_POST['filter_status'] ?? '');
@@ -3349,7 +3447,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                     $search_input = escape_string($_POST['search_input'] ?? '');
                     $show_limit = escape_string($_POST['show_limit'] ?? 5);
 
-                    $tabType = escape_string($_POST['tabType'] ?? '');
+                    $tabType = escape_string($_POST['tabType'] ?? 'all');
+
+                    // An omitted or empty tab means no status filter. Without
+                    // this the guard below adds status = '' and matches nothing.
+                    if ($tabType === '' || $tabType === '--') {
+                        $tabType = 'all';
+                    }
 
                     /* Filters */
                     $filter_status = escape_string($_POST['filter_status'] ?? '');
@@ -5479,6 +5583,121 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                 }
             }
 
+            if($action == "brand-telegram-save"){
+                if($global_user_login == true){
+                    $tgPerms = json_decode($global_response_permission['response'][0]['permission'] ?? '{}', true);
+                    $tgRole = $global_user_response['response'][0]['role'] ?? 'staff';
+                    if (!canAccessPage($tgPerms, 'brand_settings', $tgRole) || !hasPermission($tgPerms, 'brand_settings', 'edit', $tgRole)) {
+                        echo json_encode(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to update Telegram alert settings.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    $activeBrandId = (string) ($global_response_brand['response'][0]['brand_id'] ?? '');
+                    $tgStatus    = (($_POST['telegram_alert_status'] ?? 'disabled') === 'enabled') ? 'enabled' : 'disabled';
+                    $tgToken     = trim((string) ($_POST['telegram_bot_token'] ?? ''));
+                    if ($tgToken === '') $tgToken = trim((string) get_env('telegram_bot_token', $activeBrandId));
+                    if ($tgToken === '--') $tgToken = '';
+                    $tgChatId    = trim((string) ($_POST['telegram_chat_id'] ?? ''));
+                    if ($tgChatId === '' && $tgStatus === 'enabled') $tgChatId = trim((string) get_env('telegram_chat_id', $activeBrandId));
+                    if ($tgChatId === '--') $tgChatId = '';
+                    $tgCompleted = (($_POST['telegram_alert_completed'] ?? '1') === '1') ? '1' : '0';
+                    $tgPending   = (($_POST['telegram_alert_pending'] ?? '1') === '1') ? '1' : '0';
+                    $tgTwoWay    = (($_POST['telegram_two_way_enabled'] ?? '0') === '1') ? '1' : '0';
+                    $tgConfirm   = (($_POST['telegram_confirm_actions'] ?? '1') === '1') ? '1' : '0';
+
+                    if ($tgStatus === 'enabled') {
+                        if (!preg_match('/^\d+:[A-Za-z0-9_-]{20,}$/', $tgToken)) {
+                            echo json_encode(['status' => 'false', 'title' => 'Invalid Bot Token', 'message' => 'Please enter a valid Telegram Bot Token from @BotFather.', 'csrf_token' => $new_csrf_token]);
+                            exit();
+                        }
+
+                        $chatParts = preg_split('/[\s,;]+/', $tgChatId) ?: [];
+                        $validChats = [];
+                        foreach ($chatParts as $cp) {
+                            $cp = trim($cp);
+                            if ($cp === '') continue;
+                            if (!preg_match('/^(-?\d{5,20}|@[A-Za-z0-9_]{5,64})$/', $cp)) {
+                                echo json_encode(['status' => 'false', 'title' => 'Invalid Chat ID', 'message' => 'Invalid Chat ID "' . $cp . '". Use numeric IDs, group IDs (-100...), or @channel separated by commas.', 'csrf_token' => $new_csrf_token]);
+                                exit();
+                            }
+                            $validChats[$cp] = $cp;
+                        }
+                        if (empty($validChats)) {
+                            echo json_encode(['status' => 'false', 'title' => 'Invalid Chat ID', 'message' => 'Please enter at least one valid numeric Chat ID or @channel username.', 'csrf_token' => $new_csrf_token]);
+                            exit();
+                        }
+                        $tgChatId = implode(', ', array_values($validChats));
+                    }
+
+                    $prevTwoWay = get_env('telegram_two_way_enabled', $activeBrandId, '0') === '1';
+                    $prevWebhookActive = get_env('telegram_webhook_active', $activeBrandId, '0') === '1';
+
+                    set_env('telegram_alert_status', $tgStatus, $activeBrandId);
+                    set_env('telegram_bot_token', $tgToken !== '' ? $tgToken : '--', $activeBrandId);
+                    set_env('telegram_chat_id', $tgChatId !== '' ? $tgChatId : '--', $activeBrandId);
+                    set_env('telegram_alert_completed', $tgCompleted, $activeBrandId);
+                    set_env('telegram_alert_pending', $tgPending, $activeBrandId);
+                    set_env('telegram_two_way_enabled', $tgTwoWay, $activeBrandId);
+                    set_env('telegram_confirm_actions', $tgConfirm, $activeBrandId);
+
+                    $wantWebhook = ($tgStatus === 'enabled' && $tgTwoWay === '1');
+                    $saveMsg = 'Telegram payment alert settings have been updated.';
+                    $webhookActiveNow = $prevWebhookActive;
+
+                    if ($wantWebhook || ($prevTwoWay && $tgToken !== '')) {
+                        require_once __DIR__ . '/pp-telegram-bot.php';
+                        $whRes = ppTelegramSyncWebhook($activeBrandId, $site_url, $wantWebhook, $tgToken);
+                        if ($wantWebhook) {
+                            if (!empty($whRes['ok'])) {
+                                $webhookActiveNow = true;
+                                $saveMsg = 'Telegram settings saved & 2-Way Bot Webhook registered!';
+                            } else {
+                                $webhookActiveNow = false;
+                                $saveMsg = 'Settings saved, but 2-Way Webhook could not register: ' . ($whRes['error'] ?? 'Unknown error');
+                            }
+                        } else {
+                            $webhookActiveNow = false;
+                        }
+                    } else {
+                        set_env('telegram_webhook_active', '0', $activeBrandId);
+                        $webhookActiveNow = false;
+                    }
+
+                    echo json_encode(['status' => 'true', 'title' => 'Settings Saved', 'message' => $saveMsg, 'webhook_active' => $webhookActiveNow, 'csrf_token' => $new_csrf_token]);
+                }else{
+                    echo json_encode(['status' => 'false', 'title' => 'Request Failed', 'message' => 'Invalid request', 'csrf_token' => $new_csrf_token]);
+                }
+            }
+
+            if($action == "brand-telegram-test"){
+                if($global_user_login == true){
+                    $tgPerms = json_decode($global_response_permission['response'][0]['permission'] ?? '{}', true);
+                    $tgRole = $global_user_response['response'][0]['role'] ?? 'staff';
+                    if (!canAccessPage($tgPerms, 'brand_settings', $tgRole) || !hasPermission($tgPerms, 'brand_settings', 'edit', $tgRole)) {
+                        echo json_encode(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to test Telegram alerts.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    $activeBrandId = (string) ($global_response_brand['response'][0]['brand_id'] ?? '');
+                    $tgToken  = trim((string) ($_POST['telegram_bot_token'] ?? ''));
+                    $tgChatId = trim((string) ($_POST['telegram_chat_id'] ?? ''));
+                    $res = ppSendTelegramAlert(
+                        $activeBrandId,
+                        'Test Payment Alert',
+                        '100.00 BDT | bKash Personal | Test Connection',
+                        'test',
+                        ['status' => 'enabled', 'bot_token' => $tgToken, 'chat_id' => $tgChatId]
+                    );
+                    if (!empty($res['ok'])) {
+                        echo json_encode(['status' => 'true', 'title' => 'Test Alert Sent', 'message' => 'Test notification delivered to your Telegram chat.', 'csrf_token' => $new_csrf_token]);
+                    } else {
+                        echo json_encode(['status' => 'false', 'title' => 'Delivery Failed', 'message' => (string) ($res['error'] ?? 'Could not deliver message to Telegram.'), 'csrf_token' => $new_csrf_token]);
+                    }
+                }else{
+                    echo json_encode(['status' => 'false', 'title' => 'Request Failed', 'message' => 'Invalid request', 'csrf_token' => $new_csrf_token]);
+                }
+            }
+
             if($action == "device-list"){
                 if($global_user_login == true){
                     if (!canAccessPage(json_decode($global_response_permission['response'][0]['permission'], true), 'device', $global_user_response['response'][0]['role'])) {
@@ -5543,6 +5762,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                 "name"   => $row['name'],
                                 "model"   => $row['model'],
                                 "android_level"   => $row['android_level'],
+                                "device_info"   => function_exists('ppGetDeviceInfo') ? ppGetDeviceInfo($row) : [],
+                                "can_review_payments" => ppDeviceCanReviewPayments((string) $row['device_id']),
                                 "status"   => $row['status'],
                                 "created_date"     => convertUTCtoUserTZ($row['created_date'], ($global_response_brand['response'][0]['timezone'] === '--' || $global_response_brand['response'][0]['timezone'] === '') ? 'Asia/Dhaka' : $global_response_brand['response'][0]['timezone'], "M d, Y h:i A"),
                                 "updated_date"     => convertUTCtoUserTZ($row['updated_date'], ($global_response_brand['response'][0]['timezone'] === '--' || $global_response_brand['response'][0]['timezone'] === '') ? 'Asia/Dhaka' : $global_response_brand['response'][0]['timezone'], "M d, Y h:i A"),
@@ -5684,29 +5905,66 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                         exit();
                     }
 
-                    $otp = generateItemID();
-
-                    $response_brand = json_decode(getData($db_prefix.'device','WHERE status = "processing" AND d_id = "'.$pp_admin.'"'),true);
-                    if($response_brand['status'] == true){
-                        $columns = ['otp', 'updated_date'];
-                        $values = [$otp, getCurrentDatetime('Y-m-d H:i:s')];
-                        $condition = "id = '".$response_brand['response'][0]['id']."'";
-
-                        updateData($db_prefix.'device', $columns, $values, $condition);
-
+                    try {
+                        $otp = ppCreateCompanionPairing(connectDatabase(), $db_prefix, (string) $pp_admin,
+                            (string) ($global_response_brand['response'][0]['brand_id'] ?? ''));
                         echo json_encode(['status' => 'true', 'otp' => $otp, 'csrf_token' => $new_csrf_token]);
-                    }else{
-                        $device_id = generateItemID();
-
-                        $columns = ['d_id', 'device_id', 'otp', 'created_date', 'updated_date'];
-                        $values = [$pp_admin, $device_id, $otp, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                        insertData($db_prefix.'device', $columns, $values);
-
-                        echo json_encode(['status' => 'true', 'otp' => $otp, 'csrf_token' => $new_csrf_token]);
+                    } catch (Throwable $error) {
+                        error_log('Could not create companion pairing code.');
+                        echo json_encode(['status' => 'false', 'title' => 'Pairing unavailable',
+                            'message' => 'Could not generate a pairing code. Try again.', 'csrf_token' => $new_csrf_token]);
                     }
                 }else{
                     echo json_encode(['status' => 'false', 'title' => 'Request Failed', 'message' => 'Invalid request' , 'csrf_token' => $new_csrf_token]);
+                }
+            }
+
+            if($action == "toggle-device-payment-review"){
+                if($global_user_login == true){
+                    $permArr = json_decode($global_response_permission['response'][0]['permission'], true);
+                    $roleStr = $global_user_response['response'][0]['role'];
+                    if (!canAccessPage($permArr, 'device', $roleStr) || !hasPermission($permArr, 'device', 'edit', $roleStr)) {
+                        echo json_encode(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to perform this action.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    $device_id = escape_string($_POST['device_id'] ?? '');
+                    $allowed = ($_POST['allowed'] ?? '0') === '1';
+                    if ($device_id === '') {
+                        echo json_encode(['status' => 'false', 'title' => 'Error', 'message' => 'Invalid device ID.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    $deviceInfo = json_decode(getData($db_prefix . 'device', "WHERE device_id = '{$device_id}'"), true);
+                    if (empty($deviceInfo['status']) || empty($deviceInfo['response'])) {
+                        echo json_encode(['status' => 'false', 'title' => 'Error', 'message' => 'Device not found.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    // A device belongs to the brand it was paired for; legacy
+                    // rows carry '--' and are treated as unowned, not global.
+                    $deviceRow = $deviceInfo['response'][0];
+                    $deviceBrand = (string) ($deviceRow['brand_id'] ?? '');
+                    $activeBrand = (string) ($global_response_brand['response'][0]['brand_id'] ?? '');
+                    if ($deviceBrand !== '--' && $deviceBrand !== '' && $deviceBrand !== $activeBrand) {
+                        echo json_encode(['status' => 'false', 'title' => 'Access denied', 'message' => 'You do not have access to this device.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+
+                    ppSetDevicePaymentReview($device_id, $allowed);
+
+                    $devLabel = trim((string) ($deviceRow['name'] ?? ''));
+                    if ($devLabel === '' || $devLabel === '--') $devLabel = $device_id;
+                    echo json_encode([
+                        'status' => 'true',
+                        'title' => $allowed ? 'Permission Enabled' : 'Permission Disabled',
+                        'message' => $allowed
+                            ? "Pending payment approve/reject enabled for {$devLabel}."
+                            : "Pending payment approve/reject disabled for {$devLabel}.",
+                        'allowed' => $allowed,
+                        'csrf_token' => $new_csrf_token
+                    ]);
+                    exit();
                 }
             }
 
@@ -6111,7 +6369,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                     $search_input = escape_string($_POST['search_input'] ?? '');
                     $show_limit = escape_string($_POST['show_limit'] ?? 5);
 
-                    $tabType = escape_string($_POST['tabType'] ?? '');
+                    $tabType = escape_string($_POST['tabType'] ?? 'all');
+
+                    // An omitted or empty tab means no status filter. Without
+                    // this the guard below adds status = '' and matches nothing.
+                    if ($tabType === '' || $tabType === '--') {
+                        $tabType = 'all';
+                    }
 
                     /* Filters */
                     $filter_status = escape_string($_POST['filter_status'] ?? '');
@@ -6737,7 +7001,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                     $search_input = escape_string($_POST['search_input'] ?? '');
                     $show_limit = escape_string($_POST['show_limit'] ?? 5);
 
-                    $tabType = escape_string($_POST['tabType'] ?? '');
+                    $tabType = escape_string($_POST['tabType'] ?? 'all');
+
+                    // An omitted or empty tab means no status filter. Without
+                    // this the guard below adds status = '' and matches nothing.
+                    if ($tabType === '' || $tabType === '--') {
+                        $tabType = 'all';
+                    }
 
                     /* Filters */
                     $filter_status = escape_string($_POST['filter_status'] ?? '');
@@ -6901,12 +7171,29 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
 
                                     if($actionID == "approved"){
                                         if (hasPermission(json_decode($global_response_permission['response'][0]['permission'], true), 'transaction', 'approve', $global_user_response['response'][0]['role'])) {
-                                            $columns = ['status', 'updated_date'];
-                                            $values = ['completed', getCurrentDatetime('Y-m-d H:i:s')];
+                                            $approveResult = ppApprovePendingPayment($response_brand['response'][0]);
+                                            if (!$approveResult['ok']) {
+                                                $failed[] = [
+                                                    'ref' => $itemID,
+                                                    'message' => $approveResult['message']
+                                                ];
+                                                continue;
+                                            }
 
-                                            $condition = "ref = '".$itemID."'";
+                                            if (function_exists('addNotification')) {
+                                                $approvedRow = $response_brand['response'][0];
+                                                $approveGatewayInfo = json_decode(getData($db_prefix.'gateways', 'WHERE brand_id = "' . escape_string((string) ($approvedRow['brand_id'] ?? '')) . '" AND gateway_id = "' . escape_string((string) $approvedRow['gateway_id']) . '"'), true);
+                                                $approveGatewayName = $approveGatewayInfo['response'][0]['display'] ?? ($approveGatewayInfo['response'][0]['name'] ?? 'Payment');
+                                                $approveIdentifier = ($approvedRow['sender'] !== '--') ? $approvedRow['sender'] : (($approvedRow['trx_id'] !== '--') ? $approvedRow['trx_id'] : '');
+                                                addNotification(
+                                                    "Payment Successful",
+                                                    money_round($approvedRow['local_net_amount']) . " " . $approvedRow['local_currency'] . " | " . $approveGatewayName . ($approveIdentifier !== '' ? " | " . $approveIdentifier : ""),
+                                                    "success",
+                                                    ['brand_id' => $approvedRow['brand_id'] ?? '', 'tx_ref' => $approvedRow['ref'] ?? '', 'event_key' => $approvedRow['id'] ?? bin2hex(random_bytes(8))]
+                                                );
+                                            }
 
-                                            updateData($db_prefix.'transaction', $columns, $values, $condition);
+                                            $response_brand['response'][0]['status'] = 'completed';
                                         }
                                     }
 
@@ -7094,6 +7381,26 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
 
                             if (!empty($all_transactions)) {
                                 do_action('transactions.updated', $all_transactions);
+                            }
+
+                            // Record the bulk action against the audit trail. This
+                            // is the one call site the fork instruments, because it
+                            // is where money moves without a per-transaction page.
+                            if (function_exists('ppRecordAdminAudit')) {
+                                $auditSelected = is_array($selected_ids) ? count($selected_ids) : 0;
+                                $auditOutcome = !empty($failed) ? 'partial' : 'completed';
+                                $auditTarget = $actionsID . ' ' . $auditSelected . ' transaction' . ($auditSelected === 1 ? '' : 's');
+                                if (!empty($failed)) {
+                                    $auditTarget .= ' (' . count($failed) . ' failed)';
+                                }
+
+                                ppRecordAdminAudit(
+                                    $global_user_response['response'][0] ?? [],
+                                    $global_response_brand['response'][0] ?? [],
+                                    'transaction-bulk-action',
+                                    $auditOutcome,
+                                    $auditTarget
+                                );
                             }
 
                             if (!empty($failed)) {
@@ -8020,7 +8327,13 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                     $search_input = escape_string($_POST['search_input'] ?? '');
                     $show_limit = escape_string($_POST['show_limit'] ?? 5);
 
-                    $tabType = escape_string($_POST['tabType'] ?? '');
+                    $tabType = escape_string($_POST['tabType'] ?? 'all');
+
+                    // An omitted or empty tab means no status filter. Without
+                    // this the guard below adds status = '' and matches nothing.
+                    if ($tabType === '' || $tabType === '--') {
+                        $tabType = 'all';
+                    }
 
                     /* Filters */
                     $filter_status = escape_string($_POST['filter_status'] ?? '');
@@ -8952,6 +9265,224 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
 
 
 
+            if ($action == "system-update-progress") {
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] ?? '') === 'admin') {
+                    while (ob_get_level() > 0) ob_end_clean();
+                    header('Content-Type: application/json');
+                    if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+                    require_once __DIR__ . '/class-updater.php';
+                    echo json_encode(PipraPayUpdater::readProgress());
+                    exit;
+                } else {
+                    header('Content-Type: application/json');
+                    echo json_encode(['active' => false, 'percent' => 0, 'stage' => 'idle']);
+                    exit;
+                }
+            }
+
+            if ($action == "process-system-update") {
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] ?? '') === 'admin') {
+                    while (ob_get_level() > 0) ob_end_clean();
+                    header('Content-Type: application/json');
+                    @set_time_limit(300);
+                    @ignore_user_abort(true);
+                    if (session_status() === PHP_SESSION_ACTIVE) session_write_close();
+
+                    if (!empty($pp_demo_mode)) {
+                        echo json_encode(['status' => 'error', 'message' => 'This feature is disabled in the demo version.']);
+                        exit;
+                    }
+
+                    // Smooth bridge for v1.3.x 4-step updater: Step 3 already installed v2.0.0 files,
+                    // so Step 4 (which sends target_version) only needs to clean up & return success.
+                    $legacyStep = (string)($_POST['step'] ?? '');
+                    $legacyTarget = trim((string)($_POST['target_version'] ?? ''));
+                    if ($legacyStep === '4' && $legacyTarget !== '') {
+                        try {
+                            $tmpRoot = realpath(__DIR__ . '/../tmp');
+                            if ($tmpRoot) {
+                                foreach (glob($tmpRoot . '/update_*') ?: [] as $d) {
+                                    if (is_dir($d)) deleteFolder($d); elseif (is_file($d)) @unlink($d);
+                                }
+                                @unlink($tmpRoot . '/update.lock');
+                                @unlink($tmpRoot . '/update.zip');
+                            }
+                            $pdo = connectDatabase();
+                            if ($pdo) {
+                                $pdo->prepare("INSERT INTO `{$db_prefix}update_logs` (`version`, `status`, `log`, `created_at`) VALUES (?, 'Success', 'Upgraded smoothly from v1.x to v2.0.0.', ?)")->execute([$legacyTarget, getCurrentDatetime('Y-m-d H:i:s')]);
+                            }
+                        } catch (\Throwable $e) {}
+                        echo json_encode(['status' => 'success', 'version' => $legacyTarget]);
+                        exit;
+                    }
+
+                    require_once __DIR__ . '/class-updater.php';
+                    $userRow = $global_user_response['response'][0] ?? [];
+                    $permData = json_decode($global_response_permission['response'][0]['permission'] ?? '{}', true) ?: [];
+                    $res = ppRunSystemUpdate($userRow, $permData);
+                    if (($res['status'] ?? '') === 'success') {
+                        @file_put_contents(PipraPayUpdater::progressFile(), json_encode([
+                            'active' => false,
+                            'percent' => 100,
+                            'stage' => 'done',
+                            'label' => 'Update installed!',
+                            'detail' => 'System updated to v' . ($res['version'] ?? ''),
+                            'ts' => time(),
+                        ]), LOCK_EX);
+                    }
+                    echo json_encode($res);
+                    exit;
+                } else {
+                    echo json_encode(['status' => 'error', 'message' => 'Unauthorized']);
+                    exit;
+                }
+            }
+
+            if ($action == "toggle-auto-update") {
+                header('Content-Type: application/json');
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] ?? '') === 'admin') {
+                    $permData = json_decode($global_response_permission['response'][0]['permission'] ?? '{}', true) ?: [];
+                    if (!canAccessPage($permData, 'system_settings', 'admin') || !hasPermission($permData, 'system_settings', 'manage_update', 'admin')) {
+                        echo json_encode(['status' => 'false', 'message' => 'Access denied.']);
+                        exit;
+                    }
+                    $enabled = (($_POST['enabled'] ?? '') === '1' || ($_POST['enabled'] ?? '') === 'true' || ($_POST['enabled'] ?? '') === 'enabled');
+                    set_env('auto_update_enabled', $enabled ? 'enabled' : 'disabled', 'both');
+                    echo json_encode([
+                        'status' => 'true',
+                        'enabled' => $enabled,
+                        'csrf_token' => $new_csrf_token,
+                        'message' => $enabled ? 'Smart Auto-Update enabled. Updates will install only when checkout is idle.' : 'Smart Auto-Update disabled. Manual 1-click updates only.'
+                    ]);
+                    exit;
+                } else {
+                    echo json_encode(['status' => 'false', 'message' => 'Unauthorized']);
+                    exit;
+                }
+            }
+
+            if ($action == "webhook-log-resend") {
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] == 'admin' || empty($global_user_response['response'][0]['role']))) {
+                    $whId = intval($_POST['id'] ?? 0);
+                    $pdo = connectDatabase();
+                    if ($whId <= 0 || !$pdo) {
+                        echo ppAdminAuditJson(['status' => 'false', 'title' => 'Invalid Request', 'message' => 'Invalid webhook log ID.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+                    $st = $pdo->prepare("SELECT * FROM `{$db_prefix}webhook_log` WHERE id = ? LIMIT 1");
+                    $st->execute([$whId]);
+                    $row = $st->fetch(PDO::FETCH_ASSOC);
+                    if (!$row) {
+                        echo ppAdminAuditJson(['status' => 'false', 'title' => 'Not Found', 'message' => 'Webhook log entry not found.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+                    $payloadArr = json_decode((string)($row['payload'] ?? ''), true);
+                    if (!is_array($payloadArr)) {
+                        $payloadArr = [];
+                    }
+                    $resMap = sendIPNMulti([[
+                        'id'      => $row['id'],
+                        'url'     => (string)$row['url'],
+                        'payload' => $payloadArr,
+                    ]]);
+                    $code = (int)($resMap[$row['id']] ?? 0);
+                    $delivered = function_exists('ppWebhookDelivered') ? ppWebhookDelivered($code) : ($code >= 200 && $code < 300);
+                    $newAttempts = ((int)($row['attempts'] ?? 0)) + 1;
+                    $limit = get_env('geneal-application-settings-webhook_attempts_limit');
+                    $limit = ($limit === '' || $limit === '--' || (int)$limit < 1) ? 5 : (int)$limit;
+                    $newStatus = $delivered ? 'completed' : ($newAttempts >= $limit ? 'canceled' : 'pending');
+                    $now = getCurrentDatetime('Y-m-d H:i:s');
+                    $up = $pdo->prepare("UPDATE `{$db_prefix}webhook_log` SET attempts = ?, http_code = ?, status = ?, updated_date = ? WHERE id = ?");
+                    $up->execute([$newAttempts, (string)$code, $newStatus, $now, $whId]);
+                    echo ppAdminAuditJson([
+                        'status' => $delivered ? 'true' : 'false',
+                        'title' => $delivered ? 'Webhook Delivered' : 'Delivery Failed',
+                        'message' => $delivered
+                            ? 'Webhook accepted by destination (HTTP ' . $code . ').'
+                            : ($code === 0 ? 'Webhook blocked or unreachable (HTTP 0).' : 'Destination returned HTTP ' . $code . '.'),
+                        'http_code' => $code,
+                        'new_status' => $newStatus,
+                        'attempts' => $newAttempts,
+                        'updated_date' => $now,
+                        'csrf_token' => $new_csrf_token
+                    ]);
+                } else {
+                    echo ppAdminAuditJson(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to perform this action.', 'csrf_token' => $new_csrf_token]);
+                }
+                exit();
+            }
+
+            if ($action == "webhook-log-retry-pending") {
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] == 'admin' || empty($global_user_response['response'][0]['role']))) {
+                    $pdo = connectDatabase();
+                    if (!$pdo) {
+                        echo ppAdminAuditJson(['status' => 'false', 'title' => 'Error', 'message' => 'Database connection failed.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+                    $limit = get_env('geneal-application-settings-webhook_attempts_limit');
+                    $limit = ($limit === '' || $limit === '--' || (int)$limit < 1) ? 5 : (int)$limit;
+                    $st = $pdo->query("SELECT * FROM `{$db_prefix}webhook_log` WHERE status = 'pending' ORDER BY id ASC LIMIT 20");
+                    $rows = $st ? $st->fetchAll(PDO::FETCH_ASSOC) : [];
+                    if (empty($rows)) {
+                        echo ppAdminAuditJson(['status' => 'true', 'title' => 'Nothing Pending', 'message' => 'There are no pending webhooks to retry.', 'csrf_token' => $new_csrf_token]);
+                        exit();
+                    }
+                    $jobs = [];
+                    foreach ($rows as $r) {
+                        $p = json_decode((string)($r['payload'] ?? ''), true);
+                        $jobs[] = [
+                            'id'       => $r['id'],
+                            'url'      => (string)$r['url'],
+                            'payload'  => is_array($p) ? $p : [],
+                        ];
+                    }
+                    $resMap = sendIPNMulti($jobs);
+                    $okCount = 0;
+                    $failCount = 0;
+                    $now = getCurrentDatetime('Y-m-d H:i:s');
+                    $up = $pdo->prepare("UPDATE `{$db_prefix}webhook_log` SET attempts = ?, http_code = ?, status = ?, updated_date = ? WHERE id = ?");
+                    foreach ($jobs as $job) {
+                        $code = (int)($resMap[$job['id']] ?? 0);
+                        $delivered = function_exists('ppWebhookDelivered') ? ppWebhookDelivered($code) : ($code >= 200 && $code < 300);
+                        if ($delivered) { $okCount++; } else { $failCount++; }
+                        $attempts = ((int)($rows[array_search($job['id'], array_column($rows, 'id'), true)]['attempts'] ?? 0)) + 1;
+                        $newStatus = $delivered ? 'completed' : ($attempts >= $limit ? 'canceled' : 'pending');
+                        $up->execute([$attempts, (string)$code, $newStatus, $now, $job['id']]);
+                    }
+                    echo ppAdminAuditJson([
+                        'status' => 'true',
+                        'title' => 'Retry Complete',
+                        'message' => "Processed " . count($jobs) . " pending webhooks: {$okCount} delivered, {$failCount} failed.",
+                        'csrf_token' => $new_csrf_token
+                    ]);
+                } else {
+                    echo ppAdminAuditJson(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to perform this action.', 'csrf_token' => $new_csrf_token]);
+                }
+                exit();
+            }
+
+            if ($action == "webhook-log-clear") {
+                if ($global_user_login == true && ($global_user_response['response'][0]['role'] == 'admin' || empty($global_user_response['response'][0]['role']))) {
+                    $pdo = connectDatabase();
+                    $scope = trim((string)($_POST['scope'] ?? 'completed'));
+                    if ($pdo) {
+                        if ($scope === 'all') {
+                            $pdo->exec("TRUNCATE TABLE `{$db_prefix}webhook_log`");
+                            $msg = 'All webhook delivery logs have been cleared.';
+                        } else {
+                            $pdo->exec("DELETE FROM `{$db_prefix}webhook_log` WHERE status = 'completed'");
+                            $msg = 'Completed webhook logs have been cleared.';
+                        }
+                        echo ppAdminAuditJson(['status' => 'true', 'title' => 'Logs Cleared', 'message' => $msg, 'csrf_token' => $new_csrf_token]);
+                    } else {
+                        echo ppAdminAuditJson(['status' => 'false', 'title' => 'Error', 'message' => 'Database connection failed.', 'csrf_token' => $new_csrf_token]);
+                    }
+                } else {
+                    echo ppAdminAuditJson(['status' => 'false', 'title' => 'Access denied', 'message' => 'You need permission to perform this action.', 'csrf_token' => $new_csrf_token]);
+                }
+                exit();
+            }
+
         }
 
         exit();
@@ -9036,6 +9567,11 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                         $values = [$invoiceRow['brand_id'], 'invoice', $payment_id, '{ "name": "'.$customer_name.'", "email": "'.$customer_email.'", "mobile": "'.$customer_mobile.'" }', money_sanitize($amount), $currency, $source_info, $metadata, $return_url, $webhook_url, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                         insertData($db_prefix.'transaction', $columns, $values);
+
+                        if (function_exists('addNotification')) {
+                            $cleanAmount = floatval($amount);
+                            addNotification("New Payment Initiated", "$cleanAmount $currency | New Order | $payment_id", "info", ['brand_id' => $invoiceRow['brand_id'] ?? '', 'event_key' => $payment_id]);
+                        }
 
                         echo json_encode(['status' => "true", 'redirect' => $site_url.$path_payment.'/'.$payment_id]);
                     }else{
@@ -9162,6 +9698,11 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
 
                         insertData($db_prefix.'transaction', $columns, $values);
 
+                        if (function_exists('addNotification')) {
+                            $cleanAmount = floatval($paymentRow['amount']);
+                            addNotification("New Payment Initiated", "$cleanAmount $currency | New Order | $payment_id", "info", ['brand_id' => $paymentRow['brand_id'] ?? '', 'event_key' => $payment_id]);
+                        }
+
                         echo json_encode(['status' => "true", 'redirect' => $site_url.$path_payment.'/'.$payment_id]);
                     }else{
                         echo json_encode(['status' => "false", 'title' => 'Invalid Payment Link ID', 'message' => 'Please fill in all required fields before proceeding.']);
@@ -9196,6 +9737,11 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                         $values = [$brandRow['brand_id'], 'payment-link-default', $payment_id, '{ "name": "'.$customer_name.'", "email": "'.$customer_email.'", "mobile": "'.$customer_mobile.'" }', money_sanitize($amount), $currency, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                         insertData($db_prefix.'transaction', $columns, $values);
+
+                        if (function_exists('addNotification')) {
+                            $cleanAmount = floatval($amount);
+                            addNotification("New Payment Initiated", "$cleanAmount $currency | New Order | $payment_id", "info", ['brand_id' => $brandRow['brand_id'] ?? '', 'event_key' => $payment_id]);
+                        }
 
                         echo json_encode(['status' => "true", 'redirect' => $site_url.$path_payment.'/'.$payment_id]);
                     }else{
@@ -9318,26 +9864,33 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                                 if($response_Checktransaction['status'] == true){
                                                     echo json_encode(['status' => "false", 'title' => 'Duplicate Transaction ID', 'message' => 'This Transaction ID is already exits. Please provide a different one.']);
                                                 }else{
-                                                    $params = [ ':sender_key' => $gateway_info['sender_key'], ':type' => $gateway_info['sender_type'], ':trx_id' => $trxid, ':status' => 'approved' ];
+                                                    $params = [ ':sender_key' => $gateway_info['sender_key'], ':type' => $gateway_info['sender_type'], ':trx_id' => $trxid, ':status' => 'approved', ':brand_id' => $response_transaction['response'][0]['brand_id'] ];
 
-                                                    $response_pending_SMSTransaction = json_decode(getData($db_prefix.'sms_data','WHERE sender_key = :sender_key AND type = :type AND trx_id = :trx_id AND status = :status', '* FROM', $params), true);
+                                                    $response_pending_SMSTransaction = json_decode(getData($db_prefix.'sms_data','WHERE sender_key = :sender_key AND type = :type AND trx_id = :trx_id AND status = :status AND brand_id = :brand_id', '* FROM', $params), true);
                                                     if($response_pending_SMSTransaction['status'] == true){
 
                                                         $response_brand = json_decode(getData($db_prefix.'brands',' WHERE brand_id ="'.$response_transaction['response'][0]['brand_id'].'"'),true);
                                                         if($response_brand['status'] == true){
 
                                                             if (verifyPaymentTolerance($convertedAmount, $response_pending_SMSTransaction['response'][0]['amount'], $response_brand['response'][0]['payment_tolerance'])) {
-                                                                $columns = ['status', 'updated_date'];
-                                                                $values = ['used', getCurrentDatetime('Y-m-d H:i:s')];
-                                                                $condition = 'id ="'.$response_pending_SMSTransaction['response'][0]['id'].'"';
-
-                                                                updateData($db_prefix.'sms_data', $columns, $values, $condition);
-
-                                                                $columns = ['processing_fee', 'discount_amount', 'local_net_amount', 'local_currency', 'gateway_id', 'sender_key', 'sender_type', 'status', 'sender', 'trx_id', 'updated_date'];
-                                                                $values = [money_sanitize($totalProcessingFee), money_sanitize($totalDiscount), money_sanitize($convertedAmount), $response_gateway['response'][0]['currency'], $gateway_id, $gateway_info['sender_key'], $gateway_info['sender_type'] ?? '', 'completed', $response_pending_SMSTransaction['response'][0]['number'], $trxid, getCurrentDatetime('Y-m-d H:i:s')];
-                                                                $condition = 'id ="'.$response_transaction['response'][0]['id'].'"';
-
-                                                                updateData($db_prefix.'transaction', $columns, $values, $condition);
+                                                                $settlementGateway = ppSettlementGateway(connectDatabase(), $db_prefix, (string) $gateway_id, (string) $response_transaction['response'][0]['brand_id']);
+                                                                $settlementSms = $response_pending_SMSTransaction['response'][0];
+                                                                if (!$settlementGateway || !ppCommitPayment($response_transaction['response'][0], $settlementGateway, [
+                                                                    'processing_fee'   => money_sanitize($totalProcessingFee),
+                                                                    'discount_amount'  => money_sanitize($totalDiscount),
+                                                                    'local_net_amount' => money_sanitize($convertedAmount),
+                                                                    'local_currency'   => $response_gateway['response'][0]['currency'],
+                                                                    'gateway_id'       => $gateway_id,
+                                                                    'sender_key'       => $gateway_info['sender_key'],
+                                                                    'sender_type'      => $gateway_info['sender_type'] ?? '',
+                                                                    'status'           => 'completed',
+                                                                    'sender'           => $settlementSms['number'],
+                                                                    'trx_id'           => $trxid,
+                                                                    'updated_date'     => getCurrentDatetime('Y-m-d H:i:s'),
+                                                                ], ['initiated'], $settlementSms)) {
+                                                                    echo json_encode(['status' => "false", 'title' => 'Settlement Failed', 'message' => 'This Transaction ID could not be settled. It may have been claimed already.']);
+                                                                    exit();
+                                                                }
 
                                                                 $params = [ ':ref' => $transaction_id, ':status' => 'completed' ];
 
@@ -9431,12 +9984,26 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                                           if($mobile_number == ""){
                                                               echo json_encode(['status' => "false", 'title' => 'Transaction Not Matched', 'message' => 'The Transaction ID you entered could not be verified. Please try again after some time, or enter your phone number and submit for manual approval.', 'visible_number' => "true"]);
                                                           }else{
-                                                                $columns = ['processing_fee', 'discount_amount', 'local_net_amount', 'local_currency', 'gateway_id', 'sender_key', 'sender_type', 'status', 'sender', 'trx_id', 'updated_date'];
-                                                                $values = [money_sanitize($totalProcessingFee), money_sanitize($totalDiscount), money_sanitize($convertedAmount), $response_gateway['response'][0]['currency'], $gateway_id, $gateway_info['sender_key'], $gateway_info['sender_type'] ?? '', 'pending', $mobile_number, $trxid, getCurrentDatetime('Y-m-d H:i:s')];
-                                                                $condition = 'id ="'.$response_transaction['response'][0]['id'].'"';
+                                                                $pendingResult = ppMarkPaymentPending($response_transaction['response'][0], [
+                                                                    'processing_fee'   => money_sanitize($totalProcessingFee),
+                                                                    'discount_amount'  => money_sanitize($totalDiscount),
+                                                                    'local_net_amount' => money_sanitize($convertedAmount),
+                                                                    'local_currency'   => $response_gateway['response'][0]['currency'],
+                                                                    'gateway_id'       => $gateway_id,
+                                                                    'sender_key'       => $gateway_info['sender_key'],
+                                                                    'sender_type'      => $gateway_info['sender_type'] ?? '',
+                                                                    'sender'           => $mobile_number,
+                                                                    'trx_id'           => $trxid,
+                                                                    'updated_date'     => getCurrentDatetime('Y-m-d H:i:s'),
+                                                                ]);
 
-                                                                updateData($db_prefix.'transaction', $columns, $values, $condition);
-                                                                echo json_encode([ 'status' => "true", 'title' => 'Transaction Submitted', 'message' => 'Your Transaction ID has been successfully submitted' ]);
+                                                                if ($pendingResult === 'duplicate') {
+                                                                    echo json_encode(['status' => "false", 'title' => 'Duplicate Transaction ID', 'message' => 'This Transaction ID is already in use. Please provide a different one.']);
+                                                                } elseif ($pendingResult !== 'ok') {
+                                                                    echo json_encode(['status' => "false", 'title' => 'Payment Could Not Be Updated', 'message' => 'This payment is no longer open for manual verification.']);
+                                                                } else {
+                                                                    echo json_encode([ 'status' => "true", 'title' => 'Transaction Submitted', 'message' => 'Your Transaction ID has been successfully submitted' ]);
+                                                                }
                                                           }
                                                        }else{
                                                            echo json_encode(['status' => "false", 'title' => 'Transaction Not Found', 'message' => 'The Transaction ID you entered could not be verified. Please check the ID and try again after some time.']);
@@ -9449,6 +10016,39 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                             if(isset($gateway_info['verify_by']) && $gateway_info['verify_by'] == "trxid"){
                                                 $trxid = escape_string($_POST['trxid'] ?? '');
 
+                                                // Bank gateways with verification_mode=auto match the
+                                                // incoming bank SMS instead of holding the payment for
+                                                // manual review. Only applies when an SMS for this
+                                                // order has already been received.
+                                                $isAutoBank = ($gateway_info['tab'] ?? '') === 'bank'
+                                                    && !empty($gateway_info['sender_key'])
+                                                    && (($options['verification_mode'] ?? 'manual') === 'auto');
+
+                                                if ($isAutoBank) {
+                                                    try {
+                                                        pp_register_bank_auto_checkout(
+                                                            $transaction_id,
+                                                            $response_gateway['response'][0],
+                                                            $convertedAmount,
+                                                            $totalProcessingFee,
+                                                            $totalDiscount
+                                                        );
+
+                                                        if (pp_retry_bank_checkout_sms(
+                                                            $response_transaction['response'][0],
+                                                            $gateway_info['sender_key'],
+                                                            (string) ($options['account_number'] ?? ''),
+                                                            money_round($convertedAmount, 2),
+                                                            $response_brand['response'][0]['payment_tolerance'] ?? 0
+                                                        )) {
+                                                            echo json_encode(['status' => 'true', 'title' => 'Payment Received', 'message' => 'Your payment has been verified automatically.', 'redirect' => pp_checkout_address($transaction_id)]);
+                                                            exit;
+                                                        }
+                                                    } catch (Throwable $error) {
+                                                        error_log('Bank SMS verification could not be completed: ' . $error->getMessage());
+                                                    }
+                                                }
+
                                                 if($trxid == ""){
                                                     echo json_encode(['status' => "false", 'title' => 'Missing Transaction ID', 'message' => 'The Transaction ID field cannot be empty. Please provide a valid Transaction ID.']);
                                                 }else{
@@ -9460,11 +10060,24 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                                     }else{
                                                         $response_brand = json_decode(getData($db_prefix.'brands',' WHERE brand_id ="'.$response_transaction['response'][0]['brand_id'].'"'),true);
                                                         if($response_brand['status'] == true){
-                                                            $columns = ['processing_fee', 'discount_amount', 'local_net_amount', 'local_currency', 'gateway_id', 'status', 'trx_id', 'updated_date'];
-                                                            $values = [money_sanitize($totalProcessingFee), money_sanitize($totalDiscount), money_sanitize($convertedAmount), $response_gateway['response'][0]['currency'], $gateway_id, 'pending', $trxid, getCurrentDatetime('Y-m-d H:i:s')];
-                                                            $condition = 'id ="'.$response_transaction['response'][0]['id'].'"';
+                                                            $pendingResult = ppMarkPaymentPending($response_transaction['response'][0], [
+                                                                'processing_fee'   => money_sanitize($totalProcessingFee),
+                                                                'discount_amount'  => money_sanitize($totalDiscount),
+                                                                'local_net_amount' => money_sanitize($convertedAmount),
+                                                                'local_currency'   => $response_gateway['response'][0]['currency'],
+                                                                'gateway_id'       => $gateway_id,
+                                                                'trx_id'           => $trxid,
+                                                                'updated_date'     => getCurrentDatetime('Y-m-d H:i:s'),
+                                                            ]);
 
-                                                            updateData($db_prefix.'transaction', $columns, $values, $condition);
+                                                            if ($pendingResult === 'duplicate') {
+                                                                echo json_encode(['status' => "false", 'title' => 'Duplicate Transaction ID', 'message' => 'This Transaction ID is already in use. Please provide a different one.']);
+                                                                exit();
+                                                            }
+                                                            if ($pendingResult !== 'ok') {
+                                                                echo json_encode(['status' => "false", 'title' => 'Payment Could Not Be Updated', 'message' => 'This payment is no longer open for manual verification.']);
+                                                                exit();
+                                                            }
 
                                                             $params = [ ':ref' => $transaction_id, ':status' => 'pending' ];
 
@@ -9477,6 +10090,14 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                                             $gateway = $response_gateway['response'][0]['name'] ?? '';
 
                                                             $customer_info = json_decode($response_transaction['response'][0]['customer_info'], true) ?: [];
+
+                                                            if (function_exists('addNotification')) {
+                                                                addNotification("Payment Pending Review", money_round($response_transaction['response'][0]['amount']) . " " . ($response_transaction['response'][0]['currency'] ?? '') . " | " . ($gateway !== '' ? $gateway : 'Gateway') . " | " . ($response_transaction['response'][0]['ref'] ?? ''), "warning", [
+                                                                    'brand_id' => $response_brand['response'][0]['brand_id'],
+                                                                    'category' => 'payments',
+                                                                    'tx_ref'   => $response_transaction['response'][0]['ref'] ?? '',
+                                                                ]);
+                                                            }
 
                                                             $all_transactions[] = [
                                                                 "pp_id" => $response_transaction['response'][0]['ref'],
@@ -9521,11 +10142,20 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                                                 exit();
                                                             }
 
-                                                            $columns = ['processing_fee', 'discount_amount', 'local_net_amount', 'local_currency', 'gateway_id', 'status', 'trx_slip', 'updated_date'];
-                                                            $values = [money_sanitize($totalProcessingFee), money_sanitize($totalDiscount), money_sanitize($convertedAmount), $response_gateway['response'][0]['currency'], $gateway_id, 'pending', $trx_slip, getCurrentDatetime('Y-m-d H:i:s')];
-                                                            $condition = 'id ="'.$response_transaction['response'][0]['id'].'"';
+                                                            $pendingResult = ppMarkPaymentPending($response_transaction['response'][0], [
+                                                                'processing_fee'   => money_sanitize($totalProcessingFee),
+                                                                'discount_amount'  => money_sanitize($totalDiscount),
+                                                                'local_net_amount' => money_sanitize($convertedAmount),
+                                                                'local_currency'   => $response_gateway['response'][0]['currency'],
+                                                                'gateway_id'       => $gateway_id,
+                                                                'trx_slip'         => $trx_slip,
+                                                                'updated_date'     => getCurrentDatetime('Y-m-d H:i:s'),
+                                                            ]);
 
-                                                            updateData($db_prefix.'transaction', $columns, $values, $condition);
+                                                            if ($pendingResult !== 'ok') {
+                                                                echo json_encode(['status' => "false", 'title' => 'Payment Could Not Be Updated', 'message' => 'This payment is no longer open for manual verification.']);
+                                                                exit();
+                                                            }
 
                                                             $params = [ ':ref' => $transaction_id, ':status' => 'pending' ];
 
@@ -9538,6 +10168,14 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                                             $gateway = $response_gateway['response'][0]['name'] ?? '';
 
                                                             $customer_info = json_decode($response_transaction['response'][0]['customer_info'], true) ?: [];
+
+                                                            if (function_exists('addNotification')) {
+                                                                addNotification("Payment Pending Review", money_round($response_transaction['response'][0]['amount']) . " " . ($response_transaction['response'][0]['currency'] ?? '') . " | " . ($gateway !== '' ? $gateway : 'Gateway') . " | " . ($response_transaction['response'][0]['ref'] ?? ''), "warning", [
+                                                                    'brand_id' => $response_brand['response'][0]['brand_id'],
+                                                                    'category' => 'payments',
+                                                                    'tx_ref'   => $response_transaction['response'][0]['ref'] ?? '',
+                                                                ]);
+                                                            }
 
                                                             $all_transactions[] = [
                                                                 "pp_id" => $response_transaction['response'][0]['ref'],
@@ -9592,6 +10230,115 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
     if(isset($_POST['action-companion'])){
         $action = escape_string($_POST['action-companion'] ?? '');
 
+        // Payment review from the companion app. Every route here is
+        // identified by the device token, never by an admin session: the
+        // token resolves to one paired device, which resolves to one brand.
+        if (in_array($action, ['pending-payment-count', 'pending-payments', 'pending-payment-decision',
+            'payment-summary', 'payment-detail',
+            'payment-push-settings', 'payment-push-enable', 'payment-push-disable',
+            'payment-push-summary', 'payment-push-detail'], true)) {
+            header('Content-Type: application/json; charset=UTF-8');
+            header('Cache-Control: no-store');
+            $respond = static function (array $result): void {
+                echo json_encode($result, JSON_INVALID_UTF8_SUBSTITUTE);
+            };
+
+            if (!empty($pp_demo_mode) || !str_starts_with($site_url, 'https://')) {
+                $respond(['status' => 'false', 'message' => 'Payment review requires a secure portal connection.']);
+                exit;
+            }
+
+            try {
+                $db = connectDatabase();
+                $selector = ppDeviceTokenSelector($db, $db_prefix, $_POST['token'] ?? null);
+                $context = $selector === '' ? ['code' => 'PAIR_REQUIRED'] : ppCompanionReviewContext($db, $db_prefix, $selector);
+                if (isset($context['code'])) {
+                    $respond(['status' => 'false', 'code' => $context['code'],
+                        'message' => $context['code'] === 'PAIR_REQUIRED'
+                            ? 'Scan a fresh device QR code from the website to enable payment review.'
+                            : 'This device no longer has access to this brand’s transactions.']);
+                    exit;
+                }
+
+                if (in_array($action, ['payment-push-settings', 'payment-push-enable', 'payment-push-disable',
+                    'payment-push-summary', 'payment-push-detail'], true)) {
+                    require_once __DIR__ . '/pp-payment-push-api.php';
+                    $respond(ppPaymentPushApi($db, $db_prefix, $context, $action, $_POST));
+                    exit;
+                }
+
+                if ($action === 'payment-summary') {
+                    $respond(ppCompanionPaymentSummary($db, $db_prefix, $context));
+                    exit;
+                }
+                if ($action === 'payment-detail') {
+                    $ref = $_POST['ref'] ?? null;
+                    $respond(ppCompanionPaymentDetail($db, $db_prefix, $context, is_string($ref) ? $ref : ''));
+                    exit;
+                }
+                if ($action !== 'pending-payment-decision') {
+                    $page = filter_var($_POST['page'] ?? '1', FILTER_VALIDATE_INT) ?: 1;
+                    $filter = $_POST['filter'] ?? null;
+                    $search = $_POST['search'] ?? '';
+                    $respond(ppCompanionPendingPayments($db, $db_prefix, $context, $page, $action === 'pending-payment-count',
+                        is_string($filter) ? $filter : 'pending', is_string($search) ? $search : '', $filter === null));
+                    exit;
+                }
+
+                if (!ppDeviceCanReviewPayments((string) ($context['device']['device_id'] ?? ''))) {
+                    $respond(['status' => 'false', 'message' => 'This device is not allowed to approve or reject pending payments.']);
+                    exit;
+                }
+
+                $decision = $_POST['decision'] ?? null;
+                $ref = $_POST['ref'] ?? null;
+                if (!in_array($decision, ['approved', 'canceled'], true)
+                    || !is_string($ref) || !preg_match('/\A[A-Za-z0-9_-]{1,30}\z/', $ref)) {
+                    $respond(['status' => 'false', 'message' => 'The payment reference or decision is invalid.']);
+                    exit;
+                }
+
+                $reviewer = $context['user'];
+                $reviewBrand = $context['brand'];
+                $needed = $decision === 'approved' ? 'approve' : 'cancel';
+                if (!canAccessPage($context['permissions'], 'transaction', $reviewer['role'])
+                    || !hasPermission($context['permissions'], 'transaction', $needed, $reviewer['role'])) {
+                    $respond(['status' => 'false', 'message' => 'You do not have permission to review this payment.']);
+                    exit;
+                }
+
+                $paymentQuery = $db->prepare("SELECT * FROM `{$db_prefix}transaction` WHERE ref = ? AND brand_id = ? LIMIT 2");
+                $paymentQuery->execute([$ref, $reviewBrand['brand_id']]);
+                $payments = $paymentQuery->fetchAll(PDO::FETCH_ASSOC);
+                if (count($payments) !== 1 || $payments[0]['status'] !== 'pending') {
+                    $respond(['status' => 'false', 'message' => 'This payment is no longer available for review. Reload the list.']);
+                    exit;
+                }
+
+                $outcome = $decision === 'approved'
+                    ? ppApprovePendingPayment($payments[0])
+                    : ppCancelPendingPayment($payments[0], ['pending']);
+
+                if (!$outcome['ok']) {
+                    $respond(['status' => 'false', 'message' => $outcome['message']]);
+                    exit;
+                }
+
+                if (function_exists('ppRecordAdminAudit')) {
+                    ppRecordAdminAudit($reviewer, $reviewBrand, 'transaction-bulk-action', 'completed',
+                        "$decision $ref via device " . $context['device']['device_id']);
+                }
+
+                $respond(['status' => 'true', 'message' => $decision === 'approved'
+                    ? 'Payment approved.'
+                    : 'Payment rejected.']);
+            } catch (Throwable $error) {
+                error_log('Companion payment review failed: ' . get_class($error));
+                $respond(['status' => 'false', 'message' => 'Could not confirm the request. Refresh payments to check the latest status.']);
+            }
+            exit;
+        }
+
         if($action == ""){
             echo json_encode(['status' => "false", 'title' => 'Oops! Something went wrong', 'message' => 'Your request could not be processed. Please try again.']);
         }else{
@@ -9599,33 +10346,47 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                 if (!empty($pp_demo_mode)) {
                     echo json_encode(['status' => "false", 'title' => 'Demo Restriction', 'message' => 'This feature is disabled in the demo version.']);
                 }else{
-                    $onetimepassword = escape_string($_POST['onetimepassword'] ?? '');
-                    $name = escape_string($_POST['name'] ?? '');
-                    $model = escape_string($_POST['model'] ?? '');
-                    $android_level = escape_string($_POST['android_level'] ?? '');
-                    $app_version = escape_string($_POST['app_version'] ?? '');
+                    header('Content-Type: application/json; charset=UTF-8');
+                    header('Cache-Control: no-store');
 
-                    if($onetimepassword == ""){
-                        echo json_encode(['status' => "false", 'title' => 'Incomplete Information', 'message' => 'Please fill in all required fields before proceeding.']);
-                    }else{
-                        $params = [ ':otp' => $onetimepassword ];
-
-                        $response = json_decode(getData($db_prefix.'device','WHERE otp = :otp', '* FROM', $params),true);
-                        if($response['status'] == true){
-                            $otp_new = generateItemID();
-
-                            $columns = ['otp', 'name', 'model', 'android_level', 'app_version', 'status', 'updated_date'];
-                            $values = [$otp_new, $name, $model, $android_level, $app_version, 'used', getCurrentDatetime('Y-m-d H:i:s')];
-
-                            $condition = "id = '".$response['response'][0]['id']."'";
-
-                            updateData($db_prefix.'device', $columns, $values, $condition);
-
-                            echo json_encode(['status' => "true", 'token' => $otp_new]);
-                        }else{
-                            echo json_encode(['status' => "false", 'title' => 'Invalid Credentials', 'message' => 'Please enter the correct credentials or scan the QR code again.']);
-                        }
+                    $onetimepassword = $_POST['onetimepassword'] ?? null;
+                    if (!is_string($onetimepassword) || !preg_match('/\A[0-9]{10}\z/', $onetimepassword)) {
+                        echo json_encode(['status' => 'false', 'title' => 'Incomplete Information', 'message' => 'Enter a valid pairing code.']);
+                        exit;
                     }
+
+                    try {
+                        if (!ppAuthThrottle('companion-pair-ip', (string) ($_SERVER['REMOTE_ADDR'] ?? ''), 100, 600)) {
+                            echo json_encode(['status' => 'false', 'message' => 'Too many pairing attempts. Try again shortly.']);
+                            exit;
+                        }
+
+                        $details = [];
+                        foreach (['name', 'model', 'android_level', 'app_version'] as $field) {
+                            $input = $_POST[$field] ?? '';
+                            $details[$field] = is_string($input) ? substr($input, 0, 150) : '';
+                        }
+
+                        [$token, $device] = ppRedeemCompanionPairing(connectDatabase(), $db_prefix, $onetimepassword, $details);
+                    } catch (Throwable $error) {
+                        echo json_encode(['status' => 'false', 'title' => 'Invalid Credentials', 'message' => 'Use a fresh pairing code and try again.']);
+                        exit;
+                    }
+
+                    // The pair is stored; metadata or the notification must
+                    // not turn a successful pairing into an error response.
+                    try {
+                        if (function_exists('ppSaveDeviceInfo')) {
+                            ppSaveDeviceInfo(array_merge($device, $details), $_POST['device_info'] ?? null);
+                        }
+                        if (function_exists('addNotification')) {
+                            addNotification('New Device Added', 'A companion device connected successfully.', 'success');
+                        }
+                    } catch (Throwable $error) {
+                        error_log('Companion device paired, but metadata or notification could not be saved.');
+                    }
+
+                    echo json_encode(['status' => 'true', 'token' => $token]);
                 }
             }
 
@@ -9774,8 +10535,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                     $status = 'error';
                                     $reason = 'Invalid or unknown message. Code 101';
 
-                                    $columns = ['source', 'device_id', 'sender', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                    $values = ['app', $device_id, $sender, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
+                                    $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
+                                    $values = ['app', $device_id, $sender, $sender_key, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                                     insertData($db_prefix.'sms_data', $columns, $values);
 
@@ -9795,12 +10556,17 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                     $transaction_id = escape_string($result['trxid'] ?? '');
                                     $datetime = escape_string($result['datetime'] ?? '');
 
+                                    if ($sender_key === 'rocket' && $type === 'Bank') {
+                                        $sender_key = 'dbbl_bank';
+                                        $balance_verify = 'false';
+                                    }
+
                                     if($type == "" || $amount == "" || $phone_number == "" || $transaction_id == ""){
                                         $status = 'error';
                                         $reason = 'Invalid or unknown message. Code 102';
 
-                                        $columns = ['source', 'device_id', 'sender', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                        $values = ['app', $device_id, $sender, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
+                                        $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
+                                        $values = ['app', $device_id, $sender, $sender_key, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                                         insertData($db_prefix.'sms_data', $columns, $values);
 
@@ -9815,166 +10581,39 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                         exit();
                                     }
 
-                                    $params = [ ':sender_key' => $sender_key, ':trx_id' => $transaction_id ];
-
-                                    $responseSmsData = json_decode(getData($db_prefix.'sms_data','WHERE sender_key = :sender_key AND trx_id = :trx_id', '* FROM', $params),true);
-                                    if($responseSmsData['status'] == false){
-                                        if($balance_verify == "false"){
-                                            $status = 'approved';
-                                            $reason = '--';
-
-                                            $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                            $values = ['app', $device_id, $sender, $sender_key, $simslot, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                            insertData($db_prefix.'sms_data', $columns, $values);
-
-                                            $columns = ['last_sync'];
-                                            $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                            $condition = "id = '".$response['response'][0]['id']."'";
-
-                                            updateData($db_prefix.'device', $columns, $values, $condition);
-
-                                            echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
-                                        }else{
-                                            $params = [ ':device_id' => $device_id, ':sender_key' => $sender_key, ':type' => $type ];
-
-                                            $response_balance_verification = json_decode(getData($db_prefix.'balance_verification','WHERE device_id = :device_id AND sender_key = :sender_key AND type = :type', '* FROM', $params),true);
-                                            if($response_balance_verification['status'] == true){
-                                                if($response_balance_verification['response'][0]['status'] == "active"){
-                                                    if($simslot == 1){
-                                                        $bsimslot = 'Sim1';
-                                                    }else{
-                                                        $bsimslot = 'Sim2';
-                                                    }
-
-                                                    $expected_balance = money_add($response_balance_verification['response'][0]['current_balance'], $amount);
-
-                                                    if($expected_balance == $balance){
-                                                        if($response_balance_verification['response'][0]['simslot'] !== "Any"){
-                                                            if($response_balance_verification['response'][0]['simslot'] == $bsimslot){
-                                                                $status = 'approved';
-                                                                $reason = '--';
-
-                                                                $columns = ['current_balance', 'updated_date'];
-                                                                $values = [money_sanitize($expected_balance), getCurrentDatetime('Y-m-d H:i:s')];
-                                                                $condition = "id = '".$response_balance_verification['response'][0]['id']."'";
-
-                                                                updateData($db_prefix.'balance_verification', $columns, $values, $condition);
-                                                            }else{
-                                                                $status = 'awaiting-review';
-                                                                $reason = 'SIM slot and expected slot do not match. Recorded: '.$bsimslot.'; Expected: '.$response_balance_verification['response'][0]['simslot'];
-                                                            }
-                                                        }else{
-                                                            $status = 'approved';
-                                                            $reason = '--';
-
-                                                            $columns = ['current_balance', 'updated_date'];
-                                                            $values = [money_sanitize($expected_balance), getCurrentDatetime('Y-m-d H:i:s')];
-                                                            $condition = "id = '".$response_balance_verification['response'][0]['id']."'";
-
-                                                            updateData($db_prefix.'balance_verification', $columns, $values, $condition);
-                                                        }
-
-                                                        $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                                        $values = ['app', $device_id, $sender, $sender_key, $simslot, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                        insertData($db_prefix.'sms_data', $columns, $values);
-
-                                                        $columns = ['last_sync'];
-                                                        $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                        $condition = "id = '".$response['response'][0]['id']."'";
-
-                                                        updateData($db_prefix.'device', $columns, $values, $condition);
-
-                                                        echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
-                                                    }else{
-                                                        $reasons = [];
-
-                                                        $status = 'awaiting-review';
-                                                        $reasons[] = 'SMS balance and expected balance do not match. Recorded SMS balance: '.money_round($balance).'; Expected balance: '.money_round($expected_balance);
-
-                                                        if($response_balance_verification['response'][0]['simslot'] !== "Any"){
-                                                            if($response_balance_verification['response'][0]['simslot'] == $bsimslot){
-
-                                                            }else{
-                                                                $status = 'awaiting-review';
-                                                                $reasons[] = 'SIM slot and expected slot do not match. Recorded: '.$bsimslot.'; Expected: '.$response_balance_verification['response'][0]['simslot'];
-                                                            }
-                                                        }
-
-                                                        $reason = implode(' | ', $reasons);
-
-                                                        $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                                        $values = ['app', $device_id, $sender, $sender_key, $simslot, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                        insertData($db_prefix.'sms_data', $columns, $values);
-
-                                                        $columns = ['last_sync'];
-                                                        $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                        $condition = "id = '".$response['response'][0]['id']."'";
-
-                                                        updateData($db_prefix.'device', $columns, $values, $condition);
-
-                                                        reconcileByLongestChain($device_id, $sender_key, $type);
-
-                                                        echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
-                                                    }
-                                                }else{
-                                                    $status = 'approved';
-                                                    $reason = '--';
-
-                                                    $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                                    $values = ['app', $device_id, $sender, $sender_key, $simslot, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                    insertData($db_prefix.'sms_data', $columns, $values);
-
-                                                    $columns = ['last_sync'];
-                                                    $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                    $condition = "id = '".$response['response'][0]['id']."'";
-
-                                                    updateData($db_prefix.'device', $columns, $values, $condition);
-
-                                                    echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
-                                                }
-                                            }else{
-                                                $status = 'approved';
-                                                $reason = '--';
-
-                                                $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                                $values = ['app', $device_id, $sender, $sender_key, $simslot, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                insertData($db_prefix.'sms_data', $columns, $values);
-
-                                                $columns = ['last_sync'];
-                                                $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                                $condition = "id = '".$response['response'][0]['id']."'";
-
-                                                updateData($db_prefix.'device', $columns, $values, $condition);
-
-                                                echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
-                                            }
-                                        }
-                                    }else{
-                                        $status = 'error';
-                                        $reason = 'Duplicate message. Code 103';
-
-                                        $columns = ['source', 'device_id', 'sender', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                        $values = ['app', $device_id, $sender, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
-
-                                        insertData($db_prefix.'sms_data', $columns, $values);
-
-                                        $columns = ['last_sync'];
-                                        $values = [getCurrentDatetime('Y-m-d H:i:s')];
-
-                                        $condition = "id = '".$response['response'][0]['id']."'";
-
-                                        updateData($db_prefix.'device', $columns, $values, $condition);
-
+                                    require_once __DIR__ . '/pp-companion-sms.php';
+                                    $now = getCurrentDatetime('Y-m-d H:i:s');
+                                    $smsCreatedDate = $now;
+                                    $reviewReason = $result['review_reason'] ?? null;
+                                    try {
+                                        $saved = ppStoreCompanionReceipt(connectDatabase(), $db_prefix, [
+                                            'source' => 'app',
+                                            'device_id' => $device_id,
+                                            'sender' => $sender,
+                                            'sender_key' => $sender_key,
+                                            'simslot' => $simslot,
+                                            'number' => $phone_number,
+                                            'amount' => money_sanitize($amount),
+                                            'currency' => $currency,
+                                            'trx_id' => $transaction_id,
+                                            'balance' => money_sanitize($balance),
+                                            'type' => $type,
+                                            'status' => $reviewReason ? 'awaiting-review' : 'approved',
+                                            'message' => $message,
+                                            'reason' => $reviewReason ?? '--',
+                                            'created_date' => $smsCreatedDate,
+                                            'updated_date' => $now
+                                        ], $balance_verify !== 'false' && !$reviewReason);
+                                    } catch (Throwable $error) {
+                                        error_log('Companion receipt storage failed.');
+                                        http_response_code(503);
+                                        echo json_encode(['status' => 'false', 'title' => 'SMS Save Failed', 'message' => 'Could not store SMS record. Please retry.']);
+                                        exit;
+                                    }
+                                    updateData($db_prefix.'device', ['last_sync'], [$now], 'id = '.(int) $response['response'][0]['id']);
+                                    if ($saved) {
+                                        echo json_encode(['status' => 'true', 'title' => 'SMS Data Created', 'message' => 'The sms data has been created successfully.']);
+                                    } else {
                                         echo json_encode(['status' => 'false', 'title' => 'Duplicate Transaction', 'message' => 'The provided Transaction ID already exists in our system.']);
                                     }
                                 }

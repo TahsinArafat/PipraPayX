@@ -61,6 +61,22 @@ if (!defined('PipraPay_INIT')) {
                                     Copy your current cron command or generate a new key with a single click.
                                 </small>
                             </div>
+                            <div class="col-lg-12">
+                                <label class="form-label">Cron Command (preferred)</label>
+                                <div class="form-control-wrap mb-2">
+                                    <div class="input-group">
+                                        <input type="text" class="form-control" id="cron-command-secure" readonly value="curl -s -X POST -H &quot;Authorization: Bearer <?= get_env('cron-job'); ?>&quot; <?php echo $site_url.$path_cron?> >/dev/null 2>&1">
+
+                                        <button class="btn border bg-light btn-color-dark btn-hover-primary btn-icon btn-soft cron-command-copy-secure" type="button">
+                                            <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-copy"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M7 9.667a2.667 2.667 0 0 1 2.667 -2.667h8.666a2.667 2.667 0 0 1 2.667 2.667v8.666a2.667 2.667 0 0 1 -2.667 2.667h-8.666a2.667 2.667 0 0 1 -2.667 -2.667l0 -8.666" /><path d="M4.012 16.737a2.005 2.005 0 0 1 -1.012 -1.737v-10c0 -1.1 .9 -2 2 -2h10c.75 0 1.158 .385 1.5 1" /></svg>
+                                        </button>
+                                    </div>
+                                </div>
+                                <small class="form-hint">
+                                    Sends the key in a header instead of the URL, so it stays out of web server access logs
+                                    and proxy history. Both forms are accepted; the command above is the one to move to.
+                                </small>
+                            </div>
                         </div>
                     </div>
                 </div>
@@ -80,6 +96,31 @@ if (!defined('PipraPay_INIT')) {
         input.setSelectionRange(0, 99999); // For mobile devices
 
         // Copy to clipboard
+        navigator.clipboard.writeText(input.value).then(() => {
+            createToast({
+                title: 'Copied!',
+                description: 'Cron command copied to clipboard successfully.',
+                svg: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#5f38f9" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-circle-check"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /><path d="M9 12l2 2l4 -4" /></svg>`,
+                timeout: 6000,
+                top: 70
+            });
+        }).catch(err => {
+            createToast({
+                title: 'Failed!',
+                description: 'Unable to copy cron command. Please try manually.',
+                svg: `<svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#d63939" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-exclamation-circle"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M12 12m-9 0a9 9 0 1 0 18 0a9 9 0 1 0 -18 0" /><path d="M12 9v4" /><path d="M12 16v.01" /></svg>`,
+                timeout: 6000,
+                top: 70
+            });
+        });
+    });
+
+    document.querySelector('.cron-command-copy-secure').addEventListener('click', function() {
+        const input = document.getElementById('cron-command-secure');
+
+        input.select();
+        input.setSelectionRange(0, 99999); // For mobile devices
+
         navigator.clipboard.writeText(input.value).then(() => {
             createToast({
                 title: 'Copied!',
@@ -139,6 +180,7 @@ if (!defined('PipraPay_INIT')) {
                         });
 
                         document.querySelector("#cron-command").value = 'curl -s <?php echo $site_url?>cron/'+response.cron_command+' >/dev/null 2>&1';
+                        document.querySelector("#cron-command-secure").value = 'curl -s -X POST -H "Authorization: Bearer '+response.cron_command+'" <?php echo $site_url?>cron >/dev/null 2>&1';
                     } else {
                         createToast({
                             title: response.title,

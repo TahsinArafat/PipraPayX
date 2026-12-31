@@ -12,6 +12,20 @@ if (date_default_timezone_get() !== 'UTC') {
 
 $pp_functions_loaded = true;
 
+require_once __DIR__ . '/pp-ensure.php';
+require_once __DIR__ . '/pp-network-policy.php';
+require_once __DIR__ . '/pp-api-monitor.php';
+require_once __DIR__ . '/pp-device-info.php';
+require_once __DIR__ . '/pp-browser-errors.php';
+require_once __DIR__ . '/pp-admin-audit.php';
+require_once __DIR__ . '/pp-security.php';
+require_once __DIR__ . '/pp-payment-settlement.php';
+require_once __DIR__ . '/pp-login-sessions.php';
+require_once __DIR__ . '/pp-companion-payments.php';
+require_once __DIR__ . '/pp-auth-policy.php';
+require_once __DIR__ . '/pp-payment-push-outbox.php';
+require_once __DIR__ . '/pp-telegram-alert.php';
+
 function isSecureRequest()
 {
     return (!empty($_SERVER['HTTPS']) && $_SERVER['HTTPS'] !== 'off')
@@ -613,17 +627,29 @@ function reconcilePendingTransactions(): array
                 $brand = $response_brand['response'][0];
 
                 if (verifyPaymentTolerance((string)$row['local_net_amount'], (string)$sms['amount'], (string)$brand['payment_tolerance'])) {
-                    // Mark SMS as used
-                    updateData($db_prefix.'sms_data', ['status', 'updated_date'], ['used', getCurrentDatetime('Y-m-d H:i:s')], 'id = "'.(int)$sms['id'].'"');
-
-                    // Mark transaction as completed and ensure sender and sender_type are set
-                    $updateCols = ['status', 'sender', 'trx_id', 'updated_date'];
-                    $updateVals = ['completed', $sms['number'], $trx_id, getCurrentDatetime('Y-m-d H:i:s')];
-                    if (!empty($sms['type']) && (empty($row['sender_type']) || $row['sender_type'] === '--')) {
-                        $updateCols[] = 'sender_type';
-                        $updateVals[] = $sms['type'];
+                    // Settle atomically: lock the row, claim the provider
+                    // reference, consume the SMS and complete the payment in one
+                    // transaction. Two cron runs, or a manual verify racing the
+                    // sweep, could previously both pass the reads above and
+                    // credit the same SMS twice.
+                    $settlementGateway = ppSettlementGateway(connectDatabase(), $db_prefix, (string)$row['gateway_id'], (string)$row['brand_id']);
+                    if (!$settlementGateway) {
+                        continue;
                     }
-                    updateData($db_prefix.'transaction', $updateCols, $updateVals, 'id = "'.(int)$row['id'].'"');
+
+                    $settleChanges = [
+                        'status'       => 'completed',
+                        'sender'       => $sms['number'],
+                        'trx_id'       => $trx_id,
+                        'updated_date' => getCurrentDatetime('Y-m-d H:i:s'),
+                    ];
+                    if (!empty($sms['type']) && (empty($row['sender_type']) || $row['sender_type'] === '--')) {
+                        $settleChanges['sender_type'] = $sms['type'];
+                    }
+
+                    if (!ppCommitPayment($row, $settlementGateway, $settleChanges, ['pending'], $sms)) {
+                        continue;
+                    }
 
                     // Build notification payload
                     $metadata = json_decode((string)$row['metadata'], true) ?: [];
@@ -632,6 +658,16 @@ function reconcilePendingTransactions(): array
                     $customer_info = json_decode((string)$row['customer_info'], true) ?: [];
                     $net = money_sub(money_add((string)$row['amount'], (string)$row['processing_fee']), (string)$row['discount_amount']);
                     $timezone = ($brand['timezone'] === '--' || empty($brand['timezone'])) ? 'Asia/Dhaka' : $brand['timezone'];
+
+                    // Manual MFS and bank payments settle here rather than through
+                    // pp_set_transaction_status(), so they need their own hook.
+                    if (function_exists('addNotification')) {
+                        addNotification("Payment Successful", money_round($net) . " " . ($row['currency'] ?? '') . " | " . ($gateway !== '' ? $gateway : 'Gateway') . " | " . ($row['ref'] ?? ''), "success", [
+                            'brand_id' => $brand['brand_id'],
+                            'category' => 'payments',
+                            'tx_ref'   => $row['ref'] ?? '',
+                        ]);
+                    }
 
                     $row['status'] = 'completed';
                     $payload = buildTransactionPayload($row, $customer_info, $gateway, (string)$sms['number'], $net, $metadata, (string)$timezone);
@@ -746,12 +782,144 @@ function getDomainValue($input)
     return strtolower($host);
 }
 
+/**
+ * Text direction for the checkout language. Arabic and Urdu read right to left,
+ * and the theme templates put this straight into the <html dir> attribute.
+ */
+function pp_lang_dir(?string $lang = null): string
+{
+    $code = strtolower(trim((string) ($lang ?: ($_SESSION['ui_language'] ?? $_COOKIE['pp_ui_lang'] ?? 'en'))));
+
+    return in_array($code, ['ar', 'ur', 'fa', 'he'], true) ? 'rtl' : 'ltr';
+}
+
+/**
+ * Read the stored option values for one gateway. Fields marked multiple have
+ * their value JSON-encoded in the table, so they are decoded back to arrays.
+ */
+function pp_get_gateway_options($gateway_id = '', $brand_id = '')
+{
+    global $db_prefix;
+
+    $options = [];
+
+    if ($gateway_id === '' || $brand_id === '') {
+        return $options;
+    }
+
+    $params = [':gateway_id' => $gateway_id, ':brand_id' => $brand_id];
+    $response = json_decode(getData($db_prefix . 'gateways_parameter', 'WHERE gateway_id = :gateway_id AND brand_id = :brand_id', '* FROM', $params), true);
+
+    if (($response['status'] ?? false) == true) {
+        foreach ($response['response'] as $field) {
+            $value = $field['value'];
+
+            if (!empty($field['multiple']) && !empty($value)) {
+                $value = is_array($value) ? $value : json_decode($value, true);
+            }
+
+            $options[$field['option_name']] = $value;
+        }
+    }
+
+    return $options;
+}
+
+/**
+ * Refund a bKash tokenized payment through the gateway module. Returns the
+ * module's result array: status true with the refund data, or false with a
+ * message explaining why the refund was not confirmed.
+ */
+function pp_bkash_tokenized_refund($transaction = [], $refund = [])
+{
+    $gateway_id = $transaction['gateway_id'] ?? '';
+    $brand_id = $transaction['brand_id'] ?? '';
+
+    if ($gateway_id === '' || $brand_id === '') {
+        return [
+            'status' => false,
+            'message' => 'Gateway or brand not found.',
+        ];
+    }
+
+    $options = $refund['options'] ?? pp_get_gateway_options($gateway_id, $brand_id);
+
+    if (empty($options)) {
+        return [
+            'status' => false,
+            'message' => 'bKash configuration is missing.',
+        ];
+    }
+
+    if (isset($options['auto_refund']) && $options['auto_refund'] === 'off') {
+        return [
+            'status' => false,
+            'message' => 'Auto refund is disabled for this gateway.',
+        ];
+    }
+
+    $gateway_path = __DIR__ . '/../pp-modules/pp-gateways/bkash-api-tokenized/class.php';
+    if (!file_exists($gateway_path)) {
+        return [
+            'status' => false,
+            'message' => 'bKash gateway not installed.',
+        ];
+    }
+
+    require_once $gateway_path;
+
+    if (!class_exists('BkashApiTokenizedGateway')) {
+        return [
+            'status' => false,
+            'message' => 'bKash gateway class not found.',
+        ];
+    }
+
+    $gateway = new BkashApiTokenizedGateway();
+
+    if (!method_exists($gateway, 'refund')) {
+        return [
+            'status' => false,
+            'message' => 'Refund not supported by this gateway.',
+        ];
+    }
+
+    return $gateway->refund([
+        'transaction' => $transaction,
+        'options' => $options,
+        'refund' => $refund,
+    ]);
+}
+
+/**
+ * Validate a merchant-supplied invoice background image before it reaches a
+ * style attribute. Rejects anything that could break out of the url() token or
+ * carry markup, rather than escaping it at the point of use.
+ */
+function ppSafeInvoiceBackground(mixed $url): string
+{
+    if (!is_string($url)
+        || !preg_match('~\A(?:https://[^/]+/|/(?!/))[^\s<>"\'\\\\();]+\z~i', $url)
+        || strpbrk($url, "\"'\\();<>") !== false) {
+        return '';
+    }
+
+    return $url;
+}
+
 function sendIPN(string $url, array $payload): int
 {
     $json = json_encode($payload, JSON_UNESCAPED_UNICODE);
 
+    $safeOptions = ppPublicCurlOptions($url);
+
+    if ($safeOptions === null) {
+        error_log('Webhook not sent: target failed outbound policy: ' . preg_replace('/[\x00-\x1f]/', '', substr((string) $url, 0, 200)));
+        return 0;
+    }
+
     $ch = curl_init($url);
-    curl_setopt_array($ch, [
+    curl_setopt_array($ch, $safeOptions + [
         CURLOPT_POST => true,
         CURLOPT_POSTFIELDS => $json,
         CURLOPT_HTTPHEADER => [
@@ -764,8 +932,6 @@ function sendIPN(string $url, array $payload): int
         CURLOPT_TIMEOUT => 5,
         CURLOPT_FORBID_REUSE => true,
         CURLOPT_NOSIGNAL => true,
-        CURLOPT_SSL_VERIFYPEER => true,
-        CURLOPT_SSL_VERIFYHOST => 2,
         CURLOPT_WRITEFUNCTION => function ($ch, $data) {
             return strlen($data); },
     ]);
@@ -779,6 +945,8 @@ function sendIPN(string $url, array $payload): int
 
     curl_close($ch);
 
+    ppLogWebhookFailure($url, (int) $httpCode);
+
     return $httpCode;
 }
 
@@ -791,8 +959,16 @@ function sendIPNMulti(array $jobs): array
     foreach ($jobs as $job) {
         $json = json_encode($job['payload'], JSON_UNESCAPED_UNICODE);
 
+        $safeOptions = ppPublicCurlOptions($job['url']);
+
+        if ($safeOptions === null) {
+            error_log('Webhook not sent: target failed outbound policy: ' . preg_replace('/[\x00-\x1f]/', '', substr((string) $job['url'], 0, 200)));
+            $results[$job['id']] = 0;
+            continue;
+        }
+
         $ch = curl_init($job['url']);
-        curl_setopt_array($ch, [
+        curl_setopt_array($ch, $safeOptions + [
             CURLOPT_POST => true,
             CURLOPT_POSTFIELDS => $json,
             CURLOPT_HTTPHEADER => [
@@ -804,15 +980,14 @@ function sendIPNMulti(array $jobs): array
             CURLOPT_TIMEOUT => 5,
             CURLOPT_FORBID_REUSE => true,
             CURLOPT_NOSIGNAL => true,
-            CURLOPT_SSL_VERIFYPEER => true,
-            CURLOPT_SSL_VERIFYHOST => 2,
             CURLOPT_WRITEFUNCTION => fn($ch, $data) => strlen($data),
         ]);
 
         curl_multi_add_handle($mh, $ch);
         $handles[(int) $ch] = [
             'handle' => $ch,
-            'id' => $job['id']
+            'id' => $job['id'],
+            'url' => (string) $job['url']
         ];
     }
 
@@ -831,6 +1006,8 @@ function sendIPNMulti(array $jobs): array
         }
 
         $results[$id] = $code;
+
+        ppLogWebhookFailure($item['url'], (int) $code);
 
         curl_multi_remove_handle($mh, $ch);
         curl_close($ch);
@@ -909,6 +1086,69 @@ function senderWhitelist(?string $sender = null, ?string $providerKey = null, st
             'currency' => 'BDT',
             'balance_verify' => 'true',
             'senders' => ['09638-900800'],
+        ],
+        // Bank senders. Without these the admin SMS form cannot create a bank
+        // record at all (its Payment Method list is built from this array), so
+        // a bank payment could never be matched to its SMS.
+        'city_bank' => [
+            'name' => 'City Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['CITY BANK', 'CITYBANK'],
+        ],
+        'brac_bank' => [
+            'name' => 'BRAC Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['BRACBANK', 'BRAC BANK'],
+        ],
+        'dbbl_bank' => [
+            'name' => 'Dutch-Bangla Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => [],
+        ],
+        'dhaka_bank' => [
+            'name' => 'Dhaka Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['DHAKA BANK'],
+        ],
+        'bank_asia' => [
+            'name' => 'Bank Asia',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['BANK ASIA'],
+        ],
+        'ab_bank' => [
+            'name' => 'AB Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['AB BANK', 'AB BANK PLC', 'ABBANK'],
+        ],
+        'eastern_bank' => [
+            'name' => 'Eastern Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['EBL', 'Eastern Bank'],
+        ],
+        'ucb_bank' => [
+            'name' => 'UCB Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['UCB', 'UCBL'],
+        ],
+        'janata_bank' => [
+            'name' => 'Janata Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['JANATA BANK', 'JANATABANK', 'JBPLC'],
+        ],
+        'prime_bank' => [
+            'name' => 'Prime Bank',
+            'currency' => 'BDT',
+            'balance_verify' => 'false',
+            'senders' => ['PRIME BANK', 'PRIMEBANK', 'Prime Bank', 'PrimeBank'],
         ],
     ];
 
@@ -2126,6 +2366,13 @@ function pp_set_transaction_status($transactionid, $status = '', $gateway_id = '
 
             updateData($db_prefix . 'transaction', $columns, $values, $condition);
 
+            ppQueuePaymentPushEvent(
+                (int) $response_transaciton['response'][0]['id'],
+                (string) $response_transaciton['response'][0]['brand_id'],
+                (string) $response_transaciton['response'][0]['ref'],
+                'completed'
+            );
+
             $params = [':ref' => $response_transaciton['response'][0]['ref'], ':status' => 'completed'];
 
             $response_transaction = json_decode(getData($db_prefix . 'transaction', 'WHERE ref = :ref AND status = :status ', '* FROM', $params), true);
@@ -2141,6 +2388,16 @@ function pp_set_transaction_status($transactionid, $status = '', $gateway_id = '
             $response_brand = json_decode(getData($db_prefix . 'brands', ' WHERE brand_id ="' . $response_transaction['response'][0]['brand_id'] . '"'), true);
 
             $net = money_sub(money_add($response_transaction['response'][0]['amount'], $response_transaction['response'][0]['processing_fee']), $response_transaction['response'][0]['discount_amount']);
+
+            // Every API gateway settles through here, so this single point covers
+            // their completions for the admin notification bell.
+            if (function_exists('addNotification')) {
+                addNotification("Payment Successful", money_round($net) . " " . ($response_transaction['response'][0]['currency'] ?? '') . " | " . ($gateway !== '' ? $gateway : 'Gateway') . " | " . ($response_transaction['response'][0]['ref'] ?? ''), "success", [
+                    'brand_id' => $response_transaction['response'][0]['brand_id'] ?? '',
+                    'category' => 'payments',
+                    'tx_ref'   => $response_transaction['response'][0]['ref'] ?? '',
+                ]);
+            }
 
             $all_transactions = [];
 
@@ -3211,6 +3468,25 @@ function pp_gateway_render($gateway_id = '', $data = [])
             }
             if (isset($gateway_info['gateway_type']) && $gateway_info['gateway_type'] == "manual") {
                 if (isset($gateway_info['verify_by']) && $gateway_info['verify_by'] == "trxid") {
+                    // When the gateway is set to auto, remember the expected amount
+                    // so an incoming bank SMS can be matched back to this order
+                    // while it is still open.
+                    if (($gateway_info['tab'] ?? '') === 'bank'
+                        && !empty($gateway_info['sender_key'])
+                        && ($data['options']['verification_mode'] ?? 'manual') === 'auto') {
+                        try {
+                            pp_register_bank_auto_checkout(
+                                (string) $data['transaction']['ref'],
+                                $data['gateway'],
+                                $data['transaction']['local_net_amount'] ?? $data['transaction']['amount'] ?? 0,
+                                $data['transaction']['processing_fee'] ?? 0,
+                                $data['transaction']['discount_amount'] ?? 0
+                            );
+                        } catch (Throwable $error) {
+                            error_log('Could not register bank checkout for SMS verification: ' . $error->getMessage());
+                        }
+                    }
+
                     echo '
                             <form class="payment-form-submit" method="POST" enctype="multipart/form-data">
                                 <input type="hidden" name="action-v2" value="transaction-verify">
@@ -4178,3 +4454,518 @@ class QueryBuilder
     }
 }
 
+
+/**
+ * Record an in-admin notification.
+ *
+ * Distinct from the outbound alert channels in System Settings -> Notification:
+ * those push to Telegram, Discord, WhatsApp and mail, while this fills the
+ * notification bell inside the admin panel.
+ *
+ * Lazily requires its module so the common case, where nothing is being
+ * recorded, pays no cost.
+ */
+function addNotification($title, $message, $type = "info", $context = [])
+{
+    require_once __DIR__ . '/pp-notifications.php';
+
+    $stored = storeNotification($title, $message, $type, $context);
+
+    // Mirror payment notifications to the brand's Telegram chat(s). Failure
+    // here must never affect the stored notification.
+    try {
+        $brandId = trim((string) ($context['brand_id'] ?? ''));
+        if ($brandId !== '') {
+            $tLower = strtolower((string) $title);
+            $txRef = trim((string) ($context['tx_ref'] ?? ''));
+            if (strpos($tLower, 'payment successful') !== false || strpos($tLower, 'payment received') !== false || strpos($tLower, 'payment approved') !== false) {
+                ppSendTelegramAlert($brandId, (string) $title, (string) $message, 'completed', null, $txRef);
+            } elseif (strpos($tLower, 'pending review') !== false || strpos($tLower, 'payment pending') !== false) {
+                ppSendTelegramAlert($brandId, (string) $title, (string) $message, 'pending', null, $txRef);
+            }
+        }
+    } catch (Throwable $ignore) {
+    }
+
+    return $stored;
+}
+function pp_match_masked_account(string $fullAccount, string $maskedAccount): bool {
+    $full   = preg_replace('/[\s\-]+/', '', trim($fullAccount));
+    $masked = preg_replace('/[\s\-]+/', '', trim($maskedAccount));
+    if ($full === '' || $masked === '') return false;
+    if (strcasecmp($full, $masked) === 0) return true;
+
+    
+    $parts = preg_split('/[*xX\x{00D7}]+/u', $masked);
+    if (!$parts || count($parts) < 2) {
+        return strcasecmp($full, $masked) === 0;
+    }
+    $escaped = array_map(fn($p) => preg_quote($p, '/'), $parts);
+    $regex   = '/^' . implode('.*', $escaped) . '$/i';
+    return (bool)preg_match($regex, $full);
+}
+
+function pp_bank_auto_checkout_table(): string {
+    global $db_prefix;
+    static $table;
+    if ($table !== null) return $table;
+    if (!preg_match('/\A[a-zA-Z0-9_]*\z/', $db_prefix)) {
+        throw new RuntimeException('Invalid database prefix.');
+    }
+    $name = "`{$db_prefix}bank_auto_checkout`";
+    $db = connectDatabase();
+    try {
+        $db->query("SELECT 1 FROM $name LIMIT 0");
+        return $table = $name;
+    } catch (PDOException $error) {
+        if ((int) ($error->errorInfo[1] ?? 0) !== 1146) throw $error;
+    }
+    $db->exec("CREATE TABLE IF NOT EXISTS $name (
+        transaction_id BIGINT UNSIGNED NOT NULL,
+        gateway_id VARCHAR(50) NOT NULL,
+        expected_amount DECIMAL(20,8) NOT NULL,
+        processing_fee DECIMAL(20,8) NOT NULL,
+        discount_amount DECIMAL(20,8) NOT NULL,
+        expires_at DATETIME NOT NULL,
+        PRIMARY KEY (transaction_id, gateway_id),
+        KEY gateway_expiry (gateway_id, expires_at)
+    ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+    return $table = $name;
+}
+
+function pp_register_bank_auto_checkout(string $reference, array $gateway, $amount, $fee, $discount): void {
+    global $db_prefix;
+    $table = pp_bank_auto_checkout_table();
+    $db = connectDatabase();
+    $checkoutMinutes = (int) get_env('checkout_expiry_time', $gateway['brand_id']);
+    $window = $checkoutMinutes > 0 ? min(10, $checkoutMinutes) : 10;
+    $now = getCurrentDatetime();
+    $expiry = gmdate('Y-m-d H:i:s', time() + $window * 60);
+    $oldest = $checkoutMinutes > 0
+        ? gmdate('Y-m-d H:i:s', time() - $checkoutMinutes * 60)
+        : '1970-01-01 00:00:00';
+    $expiryExpression = $checkoutMinutes > 0
+        ? "LEAST(?, TIMESTAMPADD(MINUTE, $checkoutMinutes, created_date))"
+        : '?';
+    $stmt = $db->prepare("INSERT INTO $table
+        (transaction_id, gateway_id, expected_amount, processing_fee, discount_amount, expires_at)
+        SELECT id, ?, ?, ?, ?, $expiryExpression FROM `{$db_prefix}transaction`
+        WHERE brand_id = ? AND ref = ? AND status = 'initiated' AND created_date BETWEEN ? AND ?
+          AND gateway_id IN ('', '--', ?)
+        ON DUPLICATE KEY UPDATE
+          gateway_id = VALUES(gateway_id),
+          expected_amount = VALUES(expected_amount),
+          processing_fee = VALUES(processing_fee),
+          discount_amount = VALUES(discount_amount),
+          expires_at = VALUES(expires_at)");
+    $stmt->execute([$gateway['gateway_id'], money_round($amount, 2), $fee, $discount, $expiry,
+        $gateway['brand_id'], $reference, $oldest, $now, $gateway['gateway_id']]);
+}
+
+function pp_bank_sms_date_matches_order(string $senderKey, string $smsMessage, string $orderCreatedUtc, ?int $nowTs = null): bool {
+    $parsed = MFSMessageVerified($senderKey, $smsMessage);
+    $temporal = pp_parse_sms_body_temporal(is_array($parsed) ? $parsed : [], $smsMessage);
+    if ($temporal['mode'] === 'none') return true;
+
+    $now = $nowTs ?? time();
+    $tz = new DateTimeZone('Asia/Dhaka');
+    $dhakaNow = (new DateTimeImmutable('@' . $now))->setTimezone($tz);
+    $today = $dhakaNow->format('Y-m-d');
+
+    if ($temporal['mode'] === 'datetime' && $temporal['ts'] !== null) {
+        if ($temporal['ts'] > $now + 180) return false;
+        $orderTs = strtotime($orderCreatedUtc . ' UTC');
+        if ($orderTs !== false && $temporal['ts'] < $orderTs - 60) return false;
+        return true;
+    }
+
+    $receiptDay = $temporal['day'];
+    if ($receiptDay === null) return true;
+    if ($receiptDay > $today) return false;
+
+    $orderDay = convertUTCtoUserTZ($orderCreatedUtc, 'Asia/Dhaka', 'Y-m-d');
+    if ($receiptDay === $orderDay) return true;
+
+    // Allow yesterday ONLY if the order was created within 3 minutes of midnight (00:00-00:03 Asia/Dhaka)
+    $orderTimeStr = convertUTCtoUserTZ($orderCreatedUtc, 'Asia/Dhaka', 'H:i:s');
+    $yesterday = (new DateTimeImmutable($orderDay . ' 00:00:00', $tz))->modify('-1 day')->format('Y-m-d');
+    if ($receiptDay === $yesterday && $orderTimeStr <= '00:03:00') {
+        return true;
+    }
+    return false;
+}
+
+function pp_parse_sms_body_temporal(array $parsedResult, string $rawBody): array {
+    $tzDhaka = new DateTimeZone('Asia/Dhaka');
+    $candidates = [];
+    $bodyDt = trim((string)($parsedResult['datetime'] ?? ''));
+    if ($bodyDt !== '' && $bodyDt !== '--') {
+        $candidates[] = $bodyDt;
+    }
+    $text = trim($rawBody !== '' ? $rawBody : (string)($parsedResult['raw'] ?? ''));
+    if ($text !== '') {
+        $dtPatterns = [
+            '/\b(\d{4}[-\/]\d{1,2}[-\/]\d{1,2}[\s,T@]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\b/i',
+            '/\b(\d{1,2}[-\/]\d{1,2}[-\/]\d{2,4}[\s,@]+\d{1,2}:\d{2}(?::\d{2})?\s*[AP]M)\b/i',
+            '/\b(\d{1,2}[-\/]\d{1,2}[-\/]\d{2,4}[\s,@]+\d{1,2}:\d{2}(?::\d{2})?)\b/i',
+            '/\b(\d{1,2}\s+[A-Za-z]{3,9}\s+\d{2,4}[\s,@]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\b/i',
+            '/\b(\d{1,2}-[A-Za-z]{3,9}-\d{2,4}[\s,@]+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[AP]M)?)\b/i',
+        ];
+        foreach ($dtPatterns as $rp) {
+            if (preg_match($rp, $text, $rm)) {
+                $candidates[] = trim($rm[1]);
+            }
+        }
+    }
+
+    // Phase 1: Try full Date + Time formats first
+    $fullFormats = [
+        'Y-m-d H:i:s', 'Y-m-d H:i', 'Y/m/d H:i:s', 'Y/m/d H:i',
+        'Y-m-d h:i:s A', 'Y-m-d h:i A',
+        'd-m-Y h:i:s A', 'd-m-Y h:i A', 'd/m/Y h:i:s A', 'd/m/Y h:i A',
+        'd-m-y h:i:s A', 'd-m-y h:i A', 'd/m/y h:i:s A', 'd/m/y h:i A',
+        'd-m-Y H:i:s',   'd-m-Y H:i',   'd/m/Y H:i:s',   'd/m/Y H:i',
+        'd-m-y H:i:s',   'd-m-y H:i',   'd/m/y H:i:s',   'd/m/y H:i',
+        'd M y H:i:s',   'j M y H:i:s', 'd M Y H:i:s',   'j M Y H:i:s',
+        'd M y H:i',     'j M y H:i',   'd M Y H:i',     'j M Y H:i',
+        'd M y h:i:s A', 'j M y h:i:s A', 'd M Y h:i:s A', 'j M Y h:i:s A',
+        'd M y h:i A',   'j M y h:i A', 'd M Y h:i A',   'j M Y h:i A',
+        'd-M-y H:i:s',   'j-M-y H:i:s', 'd-M-Y H:i:s',   'j-M-Y H:i:s',
+        'd-M-y H:i',     'j-M-y H:i',   'd-M-Y H:i',     'j-M-Y H:i',
+        'd-M-y h:i:s A', 'j-M-y h:i:s A', 'd-M-Y h:i:s A', 'j-M-Y h:i:s A',
+        'd-M-y h:i A',   'j-M-y h:i A', 'd-M-Y h:i A',   'j-M-Y h:i A',
+    ];
+    foreach (array_unique($candidates) as $cand) {
+        $clean = preg_replace('/\s+/', ' ', str_replace(['@', ',', 'T'], ' ', trim($cand)));
+        if (strpos($clean, ':') === false) continue;
+        foreach ($fullFormats as $fmt) {
+            $dt = DateTimeImmutable::createFromFormat('!' . $fmt, $clean, $tzDhaka);
+            if ($dt !== false) {
+                $errs = DateTimeImmutable::getLastErrors();
+                if (empty($errs['warning_count']) && empty($errs['error_count'])) {
+                    $ts = $dt->getTimestamp();
+                    if ($ts > 1577836800) {
+                        return ['mode' => 'datetime', 'ts' => $ts, 'day' => $dt->format('Y-m-d'), 'raw' => $clean];
+                    }
+                }
+            }
+        }
+    }
+
+    // Phase 2: Try Date-Only formats (letter month OR numeric month)
+    $dateCandidates = [];
+    if ($bodyDt !== '' && $bodyDt !== '--' && strpos($bodyDt, ':') === false) {
+        $dateCandidates[] = $bodyDt;
+    }
+    if ($text !== '') {
+        $datePatterns = [
+            '/\b(\d{1,2}-[A-Za-z]{3}-\d{2,4})\b/i',
+            '/\b(\d{1,2}\s+[A-Za-z]{3}\s+\d{2,4})\b/i',
+            '/\b(\d{4}[-\/]\d{1,2}[-\/]\d{1,2})\b/',
+            '/\b(\d{1,2}[-\/]\d{1,2}[-\/]\d{2,4})\b/',
+        ];
+        foreach ($datePatterns as $dp) {
+            if (preg_match($dp, $text, $dm)) {
+                $dateCandidates[] = trim($dm[1]);
+            }
+        }
+    }
+    $dateOnlyFormats = [
+        'j-M-Y', 'd-M-Y', 'j-M-y', 'd-M-y',
+        'j M Y', 'd M Y', 'j M y', 'd M y',
+        'Y-m-d', 'Y/m/d',
+        'd-m-Y', 'd/m/Y', 'd-m-y', 'd/m/y',
+    ];
+    foreach (array_unique($dateCandidates) as $cand) {
+        $clean = preg_replace('/\s+/', ' ', trim($cand));
+        foreach ($dateOnlyFormats as $fmt) {
+            $dt = DateTimeImmutable::createFromFormat('!' . $fmt, $clean, $tzDhaka);
+            if ($dt !== false) {
+                $errs = DateTimeImmutable::getLastErrors();
+                if (empty($errs['warning_count']) && empty($errs['error_count'])) {
+                    $y = (int)$dt->format('Y');
+                    if ($y >= 2020 && $y <= 2100) {
+                        return ['mode' => 'date_only', 'ts' => null, 'day' => $dt->format('Y-m-d'), 'raw' => $clean];
+                    }
+                }
+            }
+        }
+    }
+
+    return ['mode' => 'none', 'ts' => null, 'day' => null, 'raw' => null];
+}
+
+function pp_try_auto_verify_pending_bank_sms(string $sender_key, string $masked_account, $amount, string $sms_trx_id, ?string $requiredRef = null): bool {
+    global $db_prefix;
+    if ($sender_key === '' || $masked_account === '') return false;
+
+    $slugMap = [
+        'city_bank'    => 'city-bank',
+        'brac_bank'    => 'brac-bank',
+        'dbbl_bank'    => 'dutch-bangla-bank',
+        'dhaka_bank'   => 'dhaka-bank',
+        'bank_asia'    => 'bank-asia',
+        'ab_bank'      => 'ab-bank',
+        'eastern_bank' => 'eastern-bank',
+        'ucb_bank'     => 'ucb-bank',
+        'janata_bank'  => 'janata-bank',
+        'prime_bank'   => 'prime-bank',
+    ];
+    if (!isset($slugMap[$sender_key])) return false;
+    $slug = $slugMap[$sender_key];
+
+    $db = connectDatabase();
+    $smsStmt = $db->prepare("SELECT * FROM `{$db_prefix}sms_data`
+        WHERE sender_key = ? AND trx_id = ? AND type = 'Bank' AND status = 'approved' LIMIT 1");
+    $smsStmt->execute([$sender_key, $sms_trx_id]);
+    $smsRow = $smsStmt->fetch(PDO::FETCH_ASSOC);
+    $receivedAt = $smsRow['created_date'] ?? '';
+    if (!$smsRow || $receivedAt === '' || $receivedAt === '--') return false;
+
+    $table = pp_bank_auto_checkout_table();
+    $gwRes = json_decode(getData($db_prefix.'gateways', 'WHERE slug = :slug AND status = "active"', '* FROM', [':slug' => $slug]), true);
+    if (empty($gwRes['status']) || empty($gwRes['response'])) return false;
+
+    $matchedCandidates = [];
+    foreach ($gwRes['response'] as $gw) {
+        $gwId    = $gw['gateway_id'];
+        $brandId = $gw['brand_id'];
+
+        
+        $pRes = json_decode(getData($db_prefix.'gateways_parameter', 'WHERE gateway_id = :gid AND brand_id = :bid', '* FROM', [':gid' => $gwId, ':bid' => $brandId]), true);
+        $opts = [];
+        if (!empty($pRes['status']) && !empty($pRes['response'])) {
+            foreach ($pRes['response'] as $p) {
+                $opts[$p['option_name']] = $p['value'];
+            }
+        }
+
+        if (($opts['verification_mode'] ?? 'manual') !== 'auto') continue;
+        if (!pp_match_masked_account((string)($opts['account_number'] ?? ''), $masked_account)) continue;
+
+        
+        $validHours = (int) get_env('sms_data_validity', $brandId);
+        if ($validHours <= 0) $validHours = 1;
+        $now = getCurrentDatetime();
+        $cutoff = gmdate('Y-m-d H:i:s', time() - $validHours * 3600);
+        if ($receivedAt < $cutoff) continue;
+        $receivedTs = strtotime($receivedAt . ' UTC');
+        $receivedGrace = $receivedTs ? gmdate('Y-m-d H:i:s', $receivedTs + 60) : $receivedAt;
+        $orders = $db->prepare("SELECT t.*, c.expected_amount AS bank_amount,
+                c.processing_fee AS bank_fee, c.discount_amount AS bank_discount
+            FROM `{$db_prefix}transaction` t
+            LEFT JOIN $table c ON c.transaction_id = t.id AND c.gateway_id = ?
+            WHERE t.brand_id = ? AND t.created_date <= ?
+              AND ((t.status = 'initiated' AND t.gateway_id IN ('', '--', ?) AND c.expires_at >= ?)
+                OR (t.status = 'pending' AND t.gateway_id = ? AND t.updated_date >= ?))
+            ORDER BY t.id ASC");
+        $orders->execute([$gwId, $brandId, $receivedGrace, $gwId, $now, $gwId, $cutoff]);
+
+        $brandRes  = json_decode(getData($db_prefix.'brands', 'WHERE brand_id = :bid', '* FROM', [':bid' => $brandId]), true);
+        $tolerance = $brandRes['response'][0]['payment_tolerance'] ?? 0;
+
+        foreach ($orders->fetchAll(PDO::FETCH_ASSOC) as $txn) {
+            if (!pp_bank_sms_date_matches_order($sender_key, (string)($smsRow['message'] ?? ''), (string)($txn['created_date'] ?? ''))) {
+                continue;
+            }
+            $reference = trim((string) ($txn['trx_id'] ?? ''));
+            if ($txn['status'] === 'pending' && $reference !== '' && $reference !== '--'
+                && !str_starts_with($reference, 'BNK-REQ-') && strcasecmp($reference, $sms_trx_id) !== 0) {
+                continue;
+            }
+            $expectedAmt = $txn['status'] === 'initiated' ? $txn['bank_amount'] : $txn['local_net_amount'];
+            if (bccomp(money_sanitize($expectedAmt), '0', 8) <= 0) continue;
+            if (verifyPaymentTolerance($expectedAmt, $amount, $tolerance)) {
+                $matchedCandidates[] = ['txn' => $txn, 'gw' => $gw, 'amount' => $expectedAmt];
+            }
+        }
+    }
+
+    
+    // Security: ALWAYS reject if multiple active orders share the exact same
+    // bank amount simultaneously — check BEFORE filtering by $requiredRef so
+    // polling from one checkout tab can never bypass the ambiguity guard.
+    if (count($matchedCandidates) !== 1) return false;
+
+    if ($requiredRef !== null && ($matchedCandidates[0]['txn']['ref'] ?? '') !== $requiredRef) {
+        return false;
+    }
+
+    $txn = $matchedCandidates[0]['txn'];
+    $gw  = $matchedCandidates[0]['gw'];
+
+    $finalTrxId = (string) $smsRow['trx_id'];
+    $bankPayer = pp_extract_bank_sms_payer((string)($smsRow['message'] ?? ''), (string)($smsRow['type'] ?? 'Bank'), $masked_account);
+    $aliases = (!empty($txn['trx_id']) && $txn['trx_id'] !== '--' && strcasecmp((string) $txn['trx_id'], $finalTrxId) !== 0)
+        ? [(string) $txn['trx_id']]
+        : [];
+
+    // The fork commits through ppCommitPayment(), part of its payment
+    // settlement module. That module is not ported, so this applies the same
+    // change directly and consumes the SMS the way the existing
+    // reconciliation path does.
+    $commitCols = ['processing_fee', 'discount_amount', 'local_net_amount', 'local_currency', 'sender_key', 'status', 'sender', 'trx_id', 'gateway_id', 'updated_date'];
+    $commitVals = [
+        $txn['bank_fee'] ?? $txn['processing_fee'],
+        $txn['bank_discount'] ?? $txn['discount_amount'],
+        $matchedCandidates[0]['amount'],
+        $gw['currency'],
+        $sender_key,
+        'completed',
+        $bankPayer,
+        $finalTrxId,
+        $gw['gateway_id'],
+        getCurrentDatetime('Y-m-d H:i:s'),
+    ];
+
+    updateData($db_prefix . 'transaction', $commitCols, $commitVals, 'id = "' . (int) $txn['id'] . '"');
+
+    updateData($db_prefix . 'sms_data', ['status', 'updated_date'], ['used', getCurrentDatetime('Y-m-d H:i:s')], 'id = "' . (int) $smsRow['id'] . '"');
+
+    // Confirm the row actually moved before reporting success, because
+    // insertData/updateData swallow their errors.
+    $committed = json_decode(getData($db_prefix . 'transaction', 'WHERE id = "' . (int) $txn['id'] . '" AND status = "completed"'), true);
+
+    if (empty($committed['status']) || empty($committed['response'])) {
+        return false;
+    }
+
+    ppQueuePaymentPushEvent((int) $txn['id'], (string) $txn['brand_id'], (string) ($txn['ref'] ?? ''), 'completed');
+
+    $txn['processing_fee'] = $txn['bank_fee'] ?? $txn['processing_fee'];
+    $txn['discount_amount'] = $txn['bank_discount'] ?? $txn['discount_amount'];
+    $txn['local_net_amount'] = $matchedCandidates[0]['amount'];
+    $txn['local_currency'] = $gw['currency'];
+    $txn['gateway_id'] = $gw['gateway_id'];
+    $txn['status'] = 'completed';
+    $txn['sender'] = $bankPayer;
+    $txn['trx_id'] = $finalTrxId;
+    if ($txn['source'] === 'invoice' && function_exists('ppSyncInvoicePayment')) ppSyncInvoicePayment($txn);
+
+    if (function_exists('addNotification')) {
+        $cleanAmount = floatval($amount);
+        $notifMeta = $bankPayer !== '--' ? $bankPayer : $finalTrxId;
+        addNotification("Payment Successful", "$cleanAmount " . ($gw['currency'] ?? 'BDT') . " | " . ($gw['name'] ?? 'Bank') . " | " . $notifMeta, "success", ['brand_id' => $txn['brand_id'] ?? '', 'tx_ref' => $txn['ref'] ?? '', 'event_key' => $txn['id'] ?? bin2hex(random_bytes(8))]);
+    }
+
+    
+    $webhookUrl = (string) ($txn['webhook_url'] ?? '');
+    if (($webhookUrl !== '' && $webhookUrl !== '--') || function_exists('sendCustomerEmailReceipt')) {
+        $metadata = json_decode((string) ($txn['metadata'] ?? '{}'), true) ?: [];
+        $customer_info = json_decode((string) ($txn['customer_info'] ?? '{}'), true) ?: [];
+        $brandRow = json_decode(getData($db_prefix.'brands', 'WHERE brand_id = :bid', '* FROM', [':bid' => $txn['brand_id']]), true);
+        $tz = $brandRow['response'][0]['timezone'] ?? 'Asia/Dhaka';
+        if ($tz === '' || $tz === '--') { $tz = 'Asia/Dhaka'; }
+        $net = money_sub(money_add($txn['amount'], $txn['processing_fee']), $txn['discount_amount']);
+        $ipnData = [
+            'pp_id'            => $txn['ref'],
+            'full_name'        => $customer_info['name'] ?? 'N/A',
+            'email_address'    => $customer_info['email'] ?? 'N/A',
+            'mobile_number'    => $customer_info['mobile'] ?? 'N/A',
+            'gateway'          => $gw['display'] ?? ($gw['name'] ?? ''),
+            'amount'           => money_round($txn['amount']),
+            'fee'              => money_round($txn['processing_fee']),
+            'discount_amount'  => money_round($txn['discount_amount']),
+            'total'            => money_round($net),
+            'local_net_amount' => money_round($txn['local_net_amount']),
+            'currency'         => $txn['currency'],
+            'local_currency'   => $txn['local_currency'],
+            'metadata'         => $metadata,
+            'sender'           => $bankPayer,
+            'transaction_id'   => $finalTrxId,
+            'status'           => 'completed',
+            'date'             => convertUTCtoUserTZ($txn['created_date'], $tz, 'M d, Y h:i A'),
+        ];
+        if (function_exists('sendCustomerEmailReceipt')) {
+            try {
+                sendCustomerEmailReceipt($ipnData, $brandRow['response'][0] ?? []);
+            } catch (Throwable $error) {
+                error_log('Completed bank payment receipt email could not be sent.');
+            }
+        }
+        if ($webhookUrl === '' || $webhookUrl === '--' || $txn['source'] === 'invoice') return true;
+        $payloadJson = json_encode($ipnData, JSON_UNESCAPED_UNICODE);
+        $jobId = rand();
+        $results = sendIPNMulti([['id' => $jobId, 'url' => $webhookUrl, 'payload' => $ipnData]]);
+        $deliveredCode = (int) ($results[$jobId] ?? 0);
+        if ($deliveredCode < 200 || $deliveredCode >= 300) {
+            insertData(
+                $db_prefix.'webhook_log',
+                ['ref', 'brand_id', 'payload', 'url', 'created_date', 'updated_date'],
+                [rand(), $txn['brand_id'], $payloadJson, $webhookUrl, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')]
+            );
+        }
+    }
+
+    return true;
+}
+
+function pp_retry_bank_checkout_sms(array $order, string $senderKey, string $account, $amount, $tolerance): bool {
+    global $db_prefix;
+    $created = $order['created_date'] ?? '';
+    if ($created === '' || $created === '--') return false;
+    $brandId = (string)($order['brand_id'] ?? '');
+    $createdTs = strtotime($created . ' UTC');
+    $createdGrace = $createdTs ? gmdate('Y-m-d H:i:s', $createdTs - 60) : $created;
+    $stmt = connectDatabase()->prepare("SELECT number, amount, trx_id, message FROM `{$db_prefix}sms_data`
+        WHERE sender_key = ? AND type = 'Bank' AND status = 'approved'
+          AND (brand_id = ? OR brand_id = '--' OR brand_id = '')
+          AND created_date >= ? ORDER BY id ASC");
+    $stmt->execute([$senderKey, $brandId, $createdGrace]);
+    $match = null;
+    while ($receipt = $stmt->fetch(PDO::FETCH_ASSOC)) {
+        if (!pp_match_masked_account($account, $receipt['number'])
+            || !verifyPaymentTolerance($amount, $receipt['amount'], $tolerance)) continue;
+        if (!pp_bank_sms_date_matches_order($senderKey, (string)($receipt['message'] ?? ''), (string)$created)) continue;
+        if ($match !== null) return false;
+        $match = $receipt;
+    }
+    return $match !== null && pp_try_auto_verify_pending_bank_sms($senderKey, $match['number'],
+        $match['amount'], $match['trx_id'], $order['ref']);
+}
+
+
+function pp_extract_bank_sms_payer(string $smsMessage, string $smsType = 'Bank', string $fallbackNumber = '--'): string {
+    if (strcasecmp(trim($smsType), 'Bank') !== 0) {
+        $fb = trim($fallbackNumber);
+        return $fb !== '' ? $fb : '--';
+    }
+    $msg = trim((string)preg_replace('/\s+/', ' ', $smsMessage));
+    if ($msg !== '' && preg_match('/\bfrom\s+([^.,;\r\n]+?)(?=\s+(?:at|on|via|through|thru|ref\b|bal(?:ance)?\b|avail|avl\b|fee\b|txn|trx|dt\b|date\b)|[.,;\r\n]|$)/i', $msg, $m)) {
+        $payer = trim($m[1], " \t\n\r\0\x0B:-");
+        if ($payer !== '' && strlen($payer) >= 2 && strcasecmp($payer, trim($fallbackNumber)) !== 0) {
+            return function_exists('mb_substr') ? mb_substr($payer, 0, 60) : substr($payer, 0, 60);
+        }
+    }
+    return '--';
+}
+
+/**
+ * URL base path the application is served under.
+ *
+ * "/" when the app root is the document root, or "/subdir/" when it sits in a
+ * subdirectory, derived from the real paths when they are available and from
+ * the script name otherwise.
+ */
+function pp_application_base_path(array $server, ?string $application_root = null): string {
+    $root = realpath($application_root ?? __DIR__ . '/../..');
+    $document_root = !empty($server['DOCUMENT_ROOT']) ? realpath($server['DOCUMENT_ROOT']) : false;
+    if ($root !== false && $document_root !== false) {
+        $root = rtrim(str_replace('\\', '/', $root), '/');
+        $document_root = rtrim(str_replace('\\', '/', $document_root), '/');
+        $same = PHP_OS_FAMILY === 'Windows' ? strcasecmp($root, $document_root) === 0 : $root === $document_root;
+        if ($same) return '/';
+        $prefix = $document_root . '/';
+        $inside = PHP_OS_FAMILY === 'Windows'
+            ? strncasecmp($root, $prefix, strlen($prefix)) === 0
+            : str_starts_with($root, $prefix);
+        if ($inside) return '/' . substr($root, strlen($prefix)) . '/';
+    }
+
+    foreach (['SCRIPT_NAME', 'ORIG_SCRIPT_NAME', 'PHP_SELF'] as $key) {
+        if (preg_match('#^(.*?/)index\.php(?:/.*)?$#i', (string) ($server[$key] ?? ''), $match)) {
+            return $match[1];
+        }
+    }
+    return '/';
+}

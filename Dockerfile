@@ -42,6 +42,7 @@ RUN chown -R www-data:www-data /var/www/html \
 
 COPY docker/entrypoint.sh /usr/local/bin/docker-entrypoint-piprapay.sh
 COPY docker/piprapay-install.php /usr/local/bin/piprapay-install.php
+COPY docker/pp-migrate.php /usr/local/bin/pp-migrate.php
 RUN chmod +x /usr/local/bin/docker-entrypoint-piprapay.sh
 
 EXPOSE 80

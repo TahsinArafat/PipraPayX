@@ -176,6 +176,15 @@
             </div>
             <!-- END NAVBAR LOGO -->
             <div class="navbar-nav flex-row order-md-last">
+              <div class="d-flex align-items-center">
+                <a href="#" id="nc-bell-trigger" class="nav-link px-2" aria-label="Show notifications">
+                  <svg xmlns="http://www.w3.org/2000/svg" class="bell-icon" width="26" height="26" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M14.857 17.082a23.848 23.848 0 0 0 5.454-1.31A8.967 8.967 0 0 1 18 9.75V9A6 6 0 0 0 6 9v.75a8.967 8.967 0 0 1-2.312 6.022c1.733.64 3.56 1.085 5.455 1.31m5.714 0a24.255 24.255 0 0 1-5.714 0m5.714 0a3 3 0 1 1-5.714 0"/>
+                  </svg>
+                  <span class="d-none" id="notification-badge"></span>
+                </a>
+                <?php require __DIR__.'/notification-panel.php'; ?>
+              </div>
               <div class="nav-item dropdown">
                 <a href="#" class="nav-link d-flex lh-1 p-0 px-2" data-bs-toggle="dropdown" aria-label="Open user menu" aria-expanded="false">
                   <span class="avatar avatar-sm" style="background-image: url(https://ui-avatars.com/api/?name=<?php echo getNameChars($global_user_response['response'][0]['full_name'], 2);?>&color=FFFFFF&background=343a40"> </span>
@@ -404,6 +413,16 @@
                   <span class="nav-link-title ms-2">System Settings</span>
                 </a>
               </li>
+
+              <!-- System Logs -->
+              <?php if (canAccessPage(json_decode($global_response_permission['response'][0]['permission'], true), 'system_settings', $global_user_response['response'][0]['role']) && ($global_user_response['response'][0]['role'] ?? '') === 'admin'): ?>
+              <li class="nav-item nav-item-system-logs" onclick="load_content('System Logs','<?php echo $site_url.$path_admin ?>/system-logs','nav-item-system-logs')">
+                <a href="javascript:void(0)" class="nav-link d-flex align-items-center rounded">
+                  <span class="nav-link-icon d-inline-flex align-items-center justify-content-center"><svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="icon icon-tabler icons-tabler-outline icon-tabler-report-analytics"><path stroke="none" d="M0 0h24v24H0z" fill="none"/><path d="M9 5h-2a2 2 0 0 0 -2 2v12a2 2 0 0 0 2 2h10a2 2 0 0 0 2 -2v-12a2 2 0 0 0 -2 -2h-2" /><path d="M9 3h6v4h-6l0 -4" /><path d="M9 12h2v5h-2z" /><path d="M13 9h2v8h-2z" /><path d="M17 14h2v3h-2z" /></svg></span>
+                  <span class="nav-link-title ms-2">System Logs</span>
+                </a>
+              </li>
+              <?php endif; ?>
 
               <!-- Activities -->
               <li class="nav-item nav-item-activities" onclick="load_content('Activities','<?php echo $site_url.$path_admin ?>/activities','nav-item-activities')">
@@ -1041,6 +1060,20 @@
 
             load_content(pageTitle, currentUrl, nav_id);
         });
+    </script>
+    <?php
+        if (empty($_SESSION['notification_token'])) {
+            $_SESSION['notification_token'] = bin2hex(random_bytes(32));
+        }
+    ?>
+    <script>
+    window.ppNotifications = <?php echo json_encode([
+        'url'         => rtrim($site_url, '/') . '/' . $path_admin . '/notifications_ajax',
+        'base'        => rtrim($site_url, '/') . '/' . $path_admin,
+        'token'       => $_SESSION['notification_token'],
+        'maintenance' => in_array($global_user_response['response'][0]['role'] ?? '', ['', 'admin'], true)
+    ], JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;
+    <?php readfile(__DIR__ . '/notifications.js'); ?>
     </script>
 </body>
 </html>

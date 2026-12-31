@@ -34,6 +34,10 @@
         }
     }
 
+    if (!class_exists('PipraPayLogger') && file_exists(__DIR__ . '/pp-content/pp-include/pp-error-logger.php')) {
+        require_once __DIR__ . '/pp-content/pp-include/pp-error-logger.php';
+    }
+
     if(file_exists(__DIR__ . '/pp-content/pp-include/pp-adapter.php')){
         if (!isset($pp_adapter_loaded)) {
             require __DIR__ . '/pp-content/pp-include/pp-adapter.php';
@@ -68,6 +72,18 @@
     header('X-Frame-Options: SAMEORIGIN');
     header('X-Content-Type-Options: nosniff');
     header('Referrer-Policy: strict-origin-when-cross-origin');
+
+    // Browser error beacon. Handled before routing because it is a JSON POST
+    // endpoint, not a page, and must answer 204 without emitting HTML.
+    if (($_GET['page'] ?? '') === 'browser-error-report') {
+        if (file_exists(__DIR__ . '/pp-content/pp-include/pp-browser-errors.php')) {
+            require_once __DIR__ . '/pp-content/pp-include/pp-browser-errors.php';
+            pp_receive_browser_error(__DIR__ . '/pp-config.php');
+        } else {
+            http_response_code(404);
+        }
+        exit;
+    }
 
     /*
     |--------------------------------------------------------------------------
@@ -261,13 +277,31 @@
                     case 'api':
                         $api_type = $segments[1] ?? null;
 
+                        // Telegram's 2-way bot calls back here. It authenticates
+                        // with the webhook secret header, not an API key, so it
+                        // must be handled before the merchant-key check below.
+                        if ($api_type === 'telegram-webhook' && !empty($segments[2])) {
+                            require_once __DIR__ . '/pp-content/pp-include/pp-telegram-bot.php';
+                            ppHandleTelegramWebhook((string) $segments[2]);
+                            exit;
+                        }
+
                         header('Content-Type: application/json');
+
+                        // Record any non-2xx API response into the system logs so
+                        // merchant integration failures are diagnosable from the
+                        // admin panel instead of only from server stderr.
+                        ppRegisterApiFailureMonitor((string) ($api_type ?? 'root'));
 
                         $apiKey = getAuthorizationHeader();
 
                         $params = [ ':api_key' => $apiKey ];
 
-                        $response_api = json_decode(getData($db_prefix.'api','WHERE api_key = :api_key AND status = "active"', '* FROM', $params),true);
+                        // BINARY forces a case-sensitive compare. The default
+                        // utf8mb4_general_ci collation is case-insensitive, so
+                        // without it a key authenticates regardless of case and
+                        // two brands can hold keys differing only by case.
+                        $response_api = json_decode(getData($db_prefix.'api','WHERE BINARY api_key = :api_key AND status = "active"', '* FROM', $params),true);
                         if($response_api['status'] == false){
                             http_response_code(400);
 
@@ -1605,6 +1639,18 @@
                     case $path_admin:
                         $_GET['page_name'] = $param1;
 
+                        // The notification inbox is a JSON endpoint, not an admin
+                        // page, so it must not fall through to the SPA shell.
+                        if ($param1 === 'notifications_ajax') {
+                            if (file_exists(__DIR__ . '/pp-content/pp-admin/notifications_ajax.php')) {
+                                require __DIR__ . '/pp-content/pp-admin/notifications_ajax.php';
+                            } else {
+                                http_response_code(404);
+                                exit;
+                            }
+                            break;
+                        }
+
                         if(file_exists(__DIR__ . '/pp-content/pp-admin/index.php')){
                             require __DIR__ . '/pp-content/pp-admin/index.php';
                         }else{
@@ -1619,30 +1665,71 @@
                         break;
 
                     case $path_cron:
-                        if($param1 == ""){
-                            if(file_exists(__DIR__ . '/pp-404.php')){
-                                http_response_code(404);
-                                require __DIR__ . '/pp-404.php';
-                            }else{
-                                http_response_code(403);
-                                exit('Direct access not allowed');
-                            }
-                        }else{
-                            if(escape_string($param1) == get_env('cron-job')){
-                                $lockFile = __DIR__ . '/pp-media/storage/cron.lock';
-                                $maxLockTime = 60 * 10;
+                        // Accept the secret from either the hardened Bearer header or
+                        // the legacy /cron/<token> URL. The admin panel still hands
+                        // out the URL form, so dropping it would break every
+                        // existing scheduler on upgrade.
+                        $cron_authorization = $_SERVER['HTTP_AUTHORIZATION'] ?? $_SERVER['REDIRECT_HTTP_AUTHORIZATION'] ?? '';
 
-                                header('Content-Type: application/json');
-
-                                echo json_encode(['status' => 'true', "message" => "Cron run executed."]);
-
-                                if (file_exists($lockFile) && (time() - filemtime($lockFile)) < $maxLockTime) {
-                                    exit; 
+                        if ($cron_authorization === '' && function_exists('getallheaders')) {
+                            foreach (getallheaders() as $cron_header_name => $cron_header_value) {
+                                if (strcasecmp($cron_header_name, 'Authorization') === 0) {
+                                    $cron_authorization = $cron_header_value;
+                                    break;
                                 }
+                            }
+                        }
 
-                                file_put_contents($lockFile, time());
+                        $cron_key = (string) get_env('cron-job');
+                        $cron_presented = '';
 
-                                set_env('last-cron-invocation', getCurrentDatetime('Y-m-d H:i:s'));
+                        if (preg_match('/^Bearer ([a-f0-9]{16,64})$/Di', $cron_authorization, $cron_auth_match)) {
+                            $cron_presented = $cron_auth_match[1];
+                        } elseif (($param1 ?? '') !== '') {
+                            $cron_presented = (string) $param1;
+                        }
+
+                        if ($cron_presented === ''
+                            || !preg_match('/^[a-f0-9]{16,64}$/Di', $cron_key)
+                            || !preg_match('/^[a-f0-9]{16,64}$/Di', $cron_presented)
+                            || !hash_equals($cron_key, $cron_presented)) {
+                            http_response_code(404);
+                            exit;
+                        }
+
+                        header('Content-Type: application/json');
+                        header('Cache-Control: no-store');
+
+                        // flock gives real mutual exclusion. The previous mtime check
+                        // let a second run start whenever the first was still going.
+                        $cron_lock = @fopen(sys_get_temp_dir() . '/piprapay-cron-' . hash('sha256', __DIR__) . '.lock', 'c');
+
+                        if (!$cron_lock) {
+                            http_response_code(503);
+                            echo json_encode(['status' => 'false', 'message' => 'Scheduler lock is unavailable.']);
+                            exit;
+                        }
+
+                        if (!flock($cron_lock, LOCK_EX | LOCK_NB)) {
+                            fclose($cron_lock);
+                            http_response_code(409);
+                            echo json_encode(['status' => 'false', 'message' => 'A scheduler run is already in progress.']);
+                            exit;
+                        }
+
+                        $autoUpdateCronResult = null;
+                        try {
+                            if (get_env('auto_update_enabled', 'both', 'disabled') === 'enabled') {
+                                require_once __DIR__ . '/pp-content/pp-include/class-updater.php';
+                                $autoUpdateCronResult = PipraPayUpdater::runAutoUpdateIfSafe();
+                            }
+                        } catch (Throwable $autoUpdateErr) {
+                            error_log('Cron smart auto-update skipped: ' . $autoUpdateErr->getMessage());
+                        }
+
+                        echo json_encode(['status' => 'true', "message" => "Cron run executed.", 'auto_update' => $autoUpdateCronResult['status'] ?? 'disabled']);
+
+                        set_env('last-cron-invocation', getCurrentDatetime('Y-m-d H:i:s'));
 
                                 //auto system update
                                 //auto system update
@@ -1821,17 +1908,11 @@
                                 }
                                 //webhook pending
                                 //webhook pending
-                                unlink($lockFile);
-                            }else{
-                                if(file_exists(__DIR__ . '/pp-404.php')){
-                                    http_response_code(404);
-                                    require __DIR__ . '/pp-404.php';
-                                }else{
-                                    http_response_code(403);
-                                    exit('Direct access not allowed');
-                                }
-                            }
-                        }
+
+                        // Released implicitly when the request ends, but done
+                        // explicitly so the next scheduler tick is not made to wait.
+                        flock($cron_lock, LOCK_UN);
+                        fclose($cron_lock);
                         break;
 
                     case 'homepageRedirect':

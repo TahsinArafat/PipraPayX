@@ -103,7 +103,7 @@ CREATE TABLE `pp_balance_verification` (
   `id` int(11) NOT NULL,
   `device_id` varchar(15) NOT NULL,
   `sender_key` varchar(15) NOT NULL,
-  `type` enum('Personal','Agent','Merchant') NOT NULL DEFAULT 'Personal',
+  `type` enum('Personal','Agent','Merchant','Bank') NOT NULL DEFAULT 'Personal',
   `current_balance` decimal(20,8) NOT NULL,
   `simslot` varchar(6) NOT NULL,
   `status` enum('active','inactive') NOT NULL DEFAULT 'active',
@@ -141,6 +141,8 @@ CREATE TABLE `pp_brands` (
   `currency_code` varchar(150) NOT NULL DEFAULT 'BDT',
   `autoExchange` enum('disabled','enabled') NOT NULL DEFAULT 'disabled',
   `payment_tolerance` varchar(150) NOT NULL DEFAULT '0',
+  `redirect_url` varchar(255) NULL,
+  `email_receipt` enum('yes','no') NOT NULL DEFAULT 'no',
   `created_date` varchar(20) NOT NULL DEFAULT '--',
   `updated_date` varchar(20) NOT NULL DEFAULT '--'
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -155,9 +157,9 @@ CREATE TABLE `pp_browser_log` (
   `id` int(11) NOT NULL,
   `a_id` varchar(15) NOT NULL,
   `cookie` varchar(40) NOT NULL,
-  `browser` varchar(10) NOT NULL,
+  `browser` varchar(30) NOT NULL,
   `device` varchar(10) NOT NULL,
-  `ip` varchar(15) NOT NULL,
+  `ip` varchar(45) NOT NULL,
   `status` enum('active','expired') NOT NULL DEFAULT 'active',
   `created_date` varchar(20) NOT NULL,
   `updated_date` varchar(20) NOT NULL
@@ -215,6 +217,7 @@ CREATE TABLE `pp_device` (
   `android_level` text NULL,
   `app_version` text NULL,
   `status` enum('processing','used') NOT NULL DEFAULT 'processing',
+  `brand_id` varchar(20) NOT NULL DEFAULT '--',
   `created_date` varchar(20) NOT NULL,
   `updated_date` varchar(20) NOT NULL,
   `last_sync` varchar(20) NOT NULL DEFAULT '--'
@@ -369,6 +372,7 @@ CREATE TABLE `pp_payment_link` (
   `currency` text NOT NULL,
   `expired_date` text NOT NULL,
   `status` enum('active','inactive') NOT NULL DEFAULT 'active',
+  `return_url` varchar(255) NULL,
   `created_date` varchar(20) NOT NULL,
   `updated_date` varchar(20) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -426,10 +430,11 @@ CREATE TABLE `pp_sms_data` (
   `balance` varchar(70) NOT NULL DEFAULT '--',
   `message` text NULL,
   `reason` text NULL,
-  `type` enum('Personal','Agent','Merchant') NOT NULL DEFAULT 'Personal',
+  `type` enum('Personal','Agent','Merchant','Bank') NOT NULL DEFAULT 'Personal',
   `entry_type` enum('manual','automatic') NOT NULL DEFAULT 'automatic',
   `edit_status` enum('done','pending') NOT NULL DEFAULT 'pending',
   `status` enum('approved','awaiting-review','used','error') NOT NULL DEFAULT 'approved',
+  `brand_id` varchar(20) NOT NULL DEFAULT '--',
   `created_date` varchar(20) NOT NULL,
   `updated_date` varchar(20) NOT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
@@ -460,7 +465,7 @@ CREATE TABLE `pp_transaction` (
   `sender_type` varchar(11) NOT NULL,
   `source_info` text NULL,
   `metadata` text NULL,
-  `status` enum('completed','pending','refunded','initiated','canceled') NOT NULL DEFAULT 'initiated',
+  `status` enum('completed','pending','refunded','initiated','canceled','expired') NOT NULL DEFAULT 'initiated',
   `return_url` text NULL,
   `webhook_url` text NULL,
   `created_date` varchar(20) NOT NULL,
@@ -475,7 +480,7 @@ CREATE TABLE `pp_transaction` (
 
 CREATE TABLE `pp_webhook_log` (
   `id` int(11) NOT NULL,
-  `ref` varchar(15) NOT NULL,
+  `ref` varchar(64) NOT NULL,
   `brand_id` varchar(15) NOT NULL,
   `payload` text NOT NULL,
   `url` text NOT NULL,
@@ -485,6 +490,242 @@ CREATE TABLE `pp_webhook_log` (
   `status` enum('completed','pending','canceled') NOT NULL DEFAULT 'pending',
   `created_date` varchar(20) NOT NULL,
   `updated_date` varchar(20) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_admin_audit`
+--
+
+CREATE TABLE `pp_admin_audit` (
+  `id` bigint(20) unsigned NOT NULL,
+  `actor_id` varchar(40) NOT NULL,
+  `actor_name` varchar(120) NOT NULL,
+  `actor_role` varchar(25) NOT NULL,
+  `brand_id` varchar(40) NOT NULL DEFAULT '',
+  `brand_name` varchar(120) NOT NULL DEFAULT '',
+  `category` varchar(30) NOT NULL,
+  `action_name` varchar(64) NOT NULL,
+  `outcome` varchar(12) NOT NULL,
+  `target` varchar(255) NOT NULL DEFAULT '',
+  `created_at` datetime NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_migrations`
+--
+
+CREATE TABLE `pp_migrations` (
+  `id` int(11) NOT NULL,
+  `migration` varchar(255) NOT NULL,
+  `executed_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_notification_meta`
+--
+
+CREATE TABLE `pp_notification_meta` (
+  `notification_id` int(11) NOT NULL,
+  `brand_id` varchar(40) NOT NULL DEFAULT '',
+  `recipient` varchar(40) NOT NULL DEFAULT '',
+  `category` varchar(20) NOT NULL,
+  `target` varchar(100) NOT NULL DEFAULT '',
+  `dedup_key` char(64) DEFAULT NULL,
+  PRIMARY KEY (`notification_id`),
+  UNIQUE KEY `dedup_key` (`dedup_key`),
+  KEY `audience` (`brand_id`,`recipient`,`category`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_notification_state`
+--
+
+CREATE TABLE `pp_notification_state` (
+  `notification_id` int(11) NOT NULL,
+  `user_id` varchar(40) NOT NULL,
+  `is_read` tinyint(1) NOT NULL DEFAULT '0',
+  `dismissed` tinyint(1) NOT NULL DEFAULT '0',
+  PRIMARY KEY (`user_id`,`notification_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_notifications`
+--
+
+CREATE TABLE `pp_notifications` (
+  `id` int(11) NOT NULL,
+  `title` varchar(255) NOT NULL,
+  `message` text NOT NULL,
+  `type` enum('success','warning','error','info') NOT NULL DEFAULT 'info',
+  `is_read` tinyint(1) NOT NULL DEFAULT 0,
+  `created_at` datetime NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_system_logs`
+--
+
+CREATE TABLE `pp_system_logs` (
+  `id` int(11) NOT NULL,
+  `error_level` varchar(50) DEFAULT NULL,
+  `message` text DEFAULT NULL,
+  `file_name` varchar(255) DEFAULT NULL,
+  `line_number` int(11) DEFAULT NULL,
+  `url` text DEFAULT NULL,
+  `ip_address` varchar(100) DEFAULT NULL,
+  `created_at` datetime DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_update_logs`
+--
+
+CREATE TABLE `pp_update_logs` (
+  `id` int(11) NOT NULL,
+  `version` varchar(50) NOT NULL,
+  `status` varchar(50) NOT NULL,
+  `log` text DEFAULT NULL,
+  `created_at` timestamp NOT NULL DEFAULT CURRENT_TIMESTAMP
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_bank_auto_checkout`
+--
+
+CREATE TABLE `pp_bank_auto_checkout` (
+  `transaction_id` bigint(20) unsigned NOT NULL,
+  `gateway_id` varchar(50) NOT NULL,
+  `expected_amount` decimal(20,8) NOT NULL,
+  `processing_fee` decimal(20,8) NOT NULL,
+  `discount_amount` decimal(20,8) NOT NULL,
+  `expires_at` datetime NOT NULL,
+  PRIMARY KEY (`transaction_id`,`gateway_id`),
+  KEY `gateway_expiry` (`gateway_id`,`expires_at`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_device_details`
+--
+
+CREATE TABLE `pp_device_details` (
+  `device_id` int(11) NOT NULL,
+  `details` text NOT NULL,
+  `updated_at` datetime NOT NULL,
+  PRIMARY KEY (`device_id`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_security_requests`
+--
+
+CREATE TABLE `pp_security_requests` (
+  `scope` varchar(24) CHARACTER SET ascii NOT NULL,
+  `request_key` char(64) CHARACTER SET ascii NOT NULL,
+  `request_hash` char(64) CHARACTER SET ascii NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_login_session_meta`
+--
+
+CREATE TABLE `pp_login_session_meta` (
+  `session_id` int(11) NOT NULL,
+  `pending` tinyint(1) NOT NULL DEFAULT 0,
+  `last_seen_at` datetime DEFAULT NULL,
+  `device_hash` char(64) DEFAULT NULL,
+  `os` varchar(20) NOT NULL DEFAULT '',
+  `ip_address` varchar(45) NOT NULL DEFAULT ''
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_companion_review_devices`
+--
+
+CREATE TABLE `pp_companion_review_devices` (
+  `device_row` int(11) NOT NULL,
+  `brand_id` varchar(15) NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_auth_state`
+--
+
+CREATE TABLE `pp_auth_state` (
+  `state_key` char(64) CHARACTER SET ascii NOT NULL,
+  `expires_at` bigint(20) unsigned NOT NULL,
+  `attempts` int(10) unsigned NOT NULL DEFAULT 0,
+  `secret_hash` varchar(255) CHARACTER SET ascii DEFAULT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_payment_push_events`
+--
+
+CREATE TABLE `pp_payment_push_events` (
+  `id` bigint unsigned NOT NULL,
+  `payment_id` int(11) NOT NULL,
+  `brand_id` varchar(15) NOT NULL,
+  `payment_ref` varchar(30) NOT NULL,
+  `payment_status` enum('pending','completed') NOT NULL,
+  `created_at` datetime NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_payment_push_devices`
+--
+
+CREATE TABLE `pp_payment_push_devices` (
+  `device_row` int(11) NOT NULL,
+  `token` varbinary(4096) NOT NULL,
+  `token_hash` char(64) CHARACTER SET ascii NOT NULL,
+  `show_amount` tinyint(1) NOT NULL DEFAULT 0,
+  `registered_at` datetime NOT NULL
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
+
+-- --------------------------------------------------------
+
+--
+-- Table structure for table `pp_payment_push_deliveries`
+--
+
+CREATE TABLE `pp_payment_push_deliveries` (
+  `event_id` bigint unsigned NOT NULL,
+  `device_row` int(11) NOT NULL,
+  `state` enum('ready','sending','sent','skipped','failed') NOT NULL DEFAULT 'ready',
+  `attempts` smallint unsigned NOT NULL DEFAULT 0,
+  `next_attempt` datetime NOT NULL,
+  `lease_id` char(32) DEFAULT NULL,
+  `lease_until` datetime DEFAULT NULL
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_general_ci;
 
 --
@@ -571,6 +812,7 @@ ALTER TABLE `pp_customer`
 ALTER TABLE `pp_device`
   ADD PRIMARY KEY (`id`),
   ADD KEY `device_id` (`device_id`),
+  ADD KEY `brand_id` (`brand_id`),
   ADD KEY `created_date` (`created_date`,`updated_date`),
   ADD KEY `a_id` (`d_id`),
   ADD KEY `otp` (`otp`),
@@ -668,6 +910,7 @@ ALTER TABLE `pp_permission`
 ALTER TABLE `pp_sms_data`
   ADD PRIMARY KEY (`id`),
   ADD KEY `device_id` (`sender_key`,`amount`,`trx_id`),
+  ADD KEY `brand_id` (`brand_id`),
   ADD KEY `created_date` (`created_date`,`updated_date`),
   ADD KEY `number` (`number`),
   ADD KEY `balance` (`balance`),
@@ -696,6 +939,93 @@ ALTER TABLE `pp_webhook_log`
   ADD PRIMARY KEY (`id`),
   ADD KEY `ref` (`ref`),
   ADD KEY `brand_id` (`brand_id`);
+
+--
+-- Indexes for table `pp_admin_audit`
+--
+ALTER TABLE `pp_admin_audit`
+  ADD PRIMARY KEY (`id`),
+  ADD KEY `actor_activity` (`actor_id`,`id`),
+  ADD KEY `category_activity` (`category`,`id`),
+  ADD KEY `activity_time` (`created_at`);
+
+--
+-- Indexes for table `pp_migrations`
+--
+ALTER TABLE `pp_migrations`
+  ADD PRIMARY KEY (`id`),
+  ADD UNIQUE KEY `migration` (`migration`);
+
+--
+-- Indexes for table `pp_notifications`
+--
+ALTER TABLE `pp_notifications`
+  ADD PRIMARY KEY (`id`),
+  ADD KEY `unread` (`is_read`,`created_at`);
+
+--
+-- Indexes for table `pp_system_logs`
+--
+ALTER TABLE `pp_system_logs`
+  ADD PRIMARY KEY (`id`),
+  ADD KEY `level_time` (`error_level`,`created_at`);
+
+--
+-- Indexes for table `pp_update_logs`
+--
+ALTER TABLE `pp_update_logs`
+  ADD PRIMARY KEY (`id`);
+
+--
+-- Indexes for table `pp_security_requests`
+--
+ALTER TABLE `pp_security_requests`
+  ADD PRIMARY KEY (`scope`,`request_key`);
+
+--
+-- Indexes for table `pp_login_session_meta`
+--
+ALTER TABLE `pp_login_session_meta`
+  ADD PRIMARY KEY (`session_id`),
+  ADD KEY `known_browser` (`device_hash`,`pending`);
+
+--
+-- Indexes for table `pp_companion_review_devices`
+--
+ALTER TABLE `pp_companion_review_devices`
+  ADD PRIMARY KEY (`device_row`),
+  ADD KEY `brand_id` (`brand_id`);
+
+--
+-- Indexes for table `pp_auth_state`
+--
+ALTER TABLE `pp_auth_state`
+  ADD PRIMARY KEY (`state_key`),
+  ADD KEY `expires_at` (`expires_at`);
+
+--
+-- Indexes for table `pp_payment_push_events`
+--
+ALTER TABLE `pp_payment_push_events`
+  ADD PRIMARY KEY (`id`),
+  ADD UNIQUE KEY `payment_event` (`payment_id`,`payment_status`),
+  ADD KEY `brand_events` (`brand_id`,`id`),
+  ADD KEY `event_time` (`created_at`);
+
+--
+-- Indexes for table `pp_payment_push_devices`
+--
+ALTER TABLE `pp_payment_push_devices`
+  ADD PRIMARY KEY (`device_row`),
+  ADD UNIQUE KEY `registered_token` (`token_hash`);
+
+--
+-- Indexes for table `pp_payment_push_deliveries`
+--
+ALTER TABLE `pp_payment_push_deliveries`
+  ADD PRIMARY KEY (`event_id`,`device_row`),
+  ADD KEY `ready_delivery` (`state`,`next_attempt`),
+  ADD KEY `expired_lease` (`state`,`lease_until`);
 
 --
 -- AUTO_INCREMENT for dumped tables
@@ -837,6 +1167,42 @@ ALTER TABLE `pp_transaction`
 -- AUTO_INCREMENT for table `pp_webhook_log`
 --
 ALTER TABLE `pp_webhook_log`
+  MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `pp_admin_audit`
+--
+ALTER TABLE `pp_admin_audit`
+  MODIFY `id` bigint(20) unsigned NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `pp_migrations`
+--
+ALTER TABLE `pp_migrations`
+  MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `pp_notifications`
+--
+ALTER TABLE `pp_notifications`
+  MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `pp_payment_push_events`
+--
+ALTER TABLE `pp_payment_push_events`
+  MODIFY `id` bigint unsigned NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `pp_system_logs`
+--
+ALTER TABLE `pp_system_logs`
+  MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
+
+--
+-- AUTO_INCREMENT for table `pp_update_logs`
+--
+ALTER TABLE `pp_update_logs`
   MODIFY `id` int(11) NOT NULL AUTO_INCREMENT;
 COMMIT;
 
