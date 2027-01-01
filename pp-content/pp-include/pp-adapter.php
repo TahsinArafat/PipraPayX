@@ -10342,6 +10342,21 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
         if($action == ""){
             echo json_encode(['status' => "false", 'title' => 'Oops! Something went wrong', 'message' => 'Your request could not be processed. Please try again.']);
         }else{
+            // The companion app holds the raw 64-character device token, while
+            // the legacy actions below look devices up by the selector that
+            // pairing stored in pp_device.otp. Resolve the raw token to its
+            // verified selector here so every action matches the paired row.
+            if ($action !== 'login') {
+                $rawToken = $_POST['token'] ?? '';
+                try {
+                    $_POST['token'] = is_string($rawToken) && preg_match('/\A[0-9]{10}\z/', $rawToken)
+                        ? $rawToken : ppDeviceTokenSelector(connectDatabase(), $db_prefix, $rawToken);
+                } catch (Throwable $error) {
+                    $_POST['token'] = '';
+                    error_log('Companion token verification unavailable.');
+                }
+            }
+
             if($action == "login"){
                 if (!empty($pp_demo_mode)) {
                     echo json_encode(['status' => "false", 'title' => 'Demo Restriction', 'message' => 'This feature is disabled in the demo version.']);
@@ -10387,6 +10402,34 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                     }
 
                     echo json_encode(['status' => 'true', 'token' => $token]);
+                }
+            }
+
+            if($action == "heartbeat"){
+                if (!empty($pp_demo_mode)) {
+                    echo json_encode(['status' => false, 'title' => 'Demo Restriction', 'message' => 'This feature is disabled in the demo version.']);
+                }else{
+                    $token = escape_string($_POST['token'] ?? '');
+                    if($token == ""){
+                        echo json_encode(['status' => false, 'title' => 'Authentication Failed', 'code' => 'invalid_token', 'message' => 'Missing device token.']);
+                    }else{
+                        $params = [ ':otp' => $token, ':status' => 'used' ];
+                        $response = json_decode(getData($db_prefix.'device','WHERE otp = :otp AND status = :status', 'id, device_id FROM', $params),true);
+                        if($response['status'] == true){
+                            $hbCols = ['updated_date'];
+                            $hbVals = [getCurrentDatetime('Y-m-d H:i:s')];
+                            foreach (['model', 'android_level', 'app_version'] as $df) {
+                                if (isset($_POST[$df]) && is_string($_POST[$df]) && trim($_POST[$df]) !== '') {
+                                    $hbCols[] = $df;
+                                    $hbVals[] = substr(trim($_POST[$df]), 0, 150);
+                                }
+                            }
+                            updateData($db_prefix.'device', $hbCols, $hbVals, "id = '" . $response['response'][0]['id'] . "'");
+                            echo json_encode(['status' => true, 'message' => 'Device heartbeat recorded.']);
+                        }else{
+                            echo json_encode(['status' => false, 'title' => 'Authentication Failed', 'code' => 'invalid_token', 'message' => 'Invalid or revoked device token.']);
+                        }
+                    }
                 }
             }
 
