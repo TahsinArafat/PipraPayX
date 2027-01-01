@@ -297,11 +297,22 @@ function ppApprovePendingPayment(array $payment): array
     $sms = null;
     $senderKey = trim((string) ($payment['sender_key'] ?? ''));
     if ($senderKey !== '' && $senderKey !== '--') {
-        $smsQuery = connectDatabase()->prepare("SELECT * FROM `{$db_prefix}sms_data`
-            WHERE brand_id = ? AND sender_key = ? AND trx_id = ? AND status = 'approved' ORDER BY id DESC LIMIT 2");
-        $smsQuery->execute([$payment['brand_id'], $senderKey, $trxId]);
-        $smsRows = $smsQuery->fetchAll(PDO::FETCH_ASSOC);
-        $sms = count($smsRows) === 1 ? $smsRows[0] : null;
+        $db = connectDatabase();
+        // Evidence tiers mirror the bulk-action reviewer: the exact receipt
+        // first, then the same provider reference when the order's sender_key
+        // drifted. Consumption inside ppCommitPayment stays atomic, so one
+        // deterministic pick can never double-credit.
+        $tiers = [
+            ['sender_key = ? AND trx_id = ?', [$senderKey, $trxId]],
+            ['trx_id = ?', [$trxId]],
+        ];
+        foreach ($tiers as [$where, $params]) {
+            $smsQuery = $db->prepare("SELECT * FROM `{$db_prefix}sms_data`
+                WHERE brand_id = ? AND status = 'approved' AND $where ORDER BY id ASC LIMIT 1");
+            $smsQuery->execute([$payment['brand_id'], ...$params]);
+            $sms = $smsQuery->fetch(PDO::FETCH_ASSOC) ?: null;
+            if ($sms !== null) break;
+        }
 
         if ($sms === null) {
             return ['ok' => false, 'message' => 'No unique approved SMS evidence found for this payment.'];
