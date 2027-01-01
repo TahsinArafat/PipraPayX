@@ -7,6 +7,40 @@ if (!defined('PipraPay_INIT')) {
 }
 
 /**
+ * Brand that owns a paired device: the device row first, then the pairing
+ * link for rows that predate a paired brand. Returns '--' when the device is
+ * unknown or unowned, which is the same sentinel the columns default to.
+ */
+function ppCompanionDeviceBrand(PDO $db, string $prefix, string $deviceId): string
+{
+    $clean = trim($deviceId);
+    if ($clean === '' || $clean === '--') {
+        return '--';
+    }
+    try {
+        $hasBrand = $db->query("SHOW COLUMNS FROM `{$prefix}device` LIKE 'brand_id'")->fetch(PDO::FETCH_ASSOC);
+        $read = $db->prepare($hasBrand
+            ? "SELECT id, brand_id FROM `{$prefix}device` WHERE device_id = ? ORDER BY id DESC LIMIT 1"
+            : "SELECT id, '--' AS brand_id FROM `{$prefix}device` WHERE device_id = ? ORDER BY id DESC LIMIT 1");
+        $read->execute([$clean]);
+        $row = $read->fetch(PDO::FETCH_ASSOC);
+        if (!$row) {
+            return '--';
+        }
+        $brand = trim((string) ($row['brand_id'] ?? ''));
+        if ($brand !== '' && $brand !== '--') {
+            return $brand;
+        }
+        $link = $db->prepare("SELECT brand_id FROM `{$prefix}companion_review_devices` WHERE device_row = ? LIMIT 1");
+        $link->execute([(int) $row['id']]);
+        $brand = trim((string) ($link->fetchColumn() ?: ''));
+        return ($brand !== '' && $brand !== '--') ? $brand : '--';
+    } catch (Throwable $ignore) {
+        return '--';
+    }
+}
+
+/**
  * Serialize concurrent companion receipts by provider and transaction ID.
  * Use the existing provider/transaction identity so legacy clients retry safely too.
  */

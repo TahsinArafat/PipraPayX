@@ -6652,8 +6652,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                             updateData($db_prefix.'balance_verification', $columns, $values, $condition);
                                         }*/
 
-                                        $columns = ['device_id', 'sender_key', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'entry_type', 'status', 'message', 'created_date', 'updated_date'];
-                                        $values = [$device_id, $sender_key, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $entry_type, $status, $message, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
+                                        $columns = ['device_id', 'sender_key', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'entry_type', 'status', 'message', 'brand_id', 'created_date', 'updated_date'];
+                                        $values = [$device_id, $sender_key, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $entry_type, $status, $message, escape_string($global_response_brand['response'][0]['brand_id'] ?? '--'), getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                                         insertData($db_prefix.'sms_data', $columns, $values);
 
@@ -6693,8 +6693,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                         updateData($db_prefix.'balance_verification', $columns, $values, $condition);
                                     }*/
 
-                                    $columns = ['device_name', 'sender_key', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'entry_type', 'status', 'message', 'created_date', 'updated_date'];
-                                    $values = [$device, $sender_key, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $entry_type, $status, $message, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
+                                    $columns = ['device_name', 'sender_key', 'number', 'amount', 'currency', 'trx_id', 'balance', 'type', 'entry_type', 'status', 'message', 'brand_id', 'created_date', 'updated_date'];
+                                    $values = [$device, $sender_key, $phone_number, money_sanitize($amount), $currency, $transaction_id, money_sanitize($balance), $type, $entry_type, $status, $message, escape_string($global_response_brand['response'][0]['brand_id'] ?? '--'), getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                                     insertData($db_prefix.'sms_data', $columns, $values);
 
@@ -10558,6 +10558,7 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
 
                         $response = json_decode(getData($db_prefix.'device','WHERE otp = :otp AND status = :status', '* FROM', $params),true);
                         if($response['status'] == true){
+                            require_once __DIR__ . '/pp-companion-sms.php';
                             $sms_list = json_decode($sms_list_raw, true);
 
                             foreach ($sms_list as $sms) {
@@ -10571,6 +10572,10 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                 $reason = '--';
 
                                 $device_id = $response['response'][0]['device_id'];
+                                // A receipt stored without its brand can never be
+                                // matched as approval evidence, which is scoped by
+                                // brand. Stamp it the same way the success path does.
+                                $deviceBrand = ppCompanionDeviceBrand(connectDatabase(), $db_prefix, (string) $device_id);
 
                                 $senderInfo = senderWhitelist($sender);
                                 if($senderInfo) {
@@ -10589,8 +10594,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                     $status = 'error';
                                     $reason = 'Invalid or unknown message. Code 101';
 
-                                    $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                    $values = ['app', $device_id, $sender, $sender_key, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
+                                    $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'status', 'message', 'reason', 'brand_id', 'created_date', 'updated_date'];
+                                    $values = ['app', $device_id, $sender, $sender_key, $simslot, $status, $message, $reason, $deviceBrand, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                                     insertData($db_prefix.'sms_data', $columns, $values);
 
@@ -10619,8 +10624,8 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                         $status = 'error';
                                         $reason = 'Invalid or unknown message. Code 102';
 
-                                        $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'status', 'message', 'reason', 'created_date', 'updated_date'];
-                                        $values = ['app', $device_id, $sender, $sender_key, $simslot, $status, $message, $reason, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
+                                        $columns = ['source', 'device_id', 'sender', 'sender_key', 'simslot', 'status', 'message', 'reason', 'brand_id', 'created_date', 'updated_date'];
+                                        $values = ['app', $device_id, $sender, $sender_key, $simslot, $status, $message, $reason, $deviceBrand, getCurrentDatetime('Y-m-d H:i:s'), getCurrentDatetime('Y-m-d H:i:s')];
 
                                         insertData($db_prefix.'sms_data', $columns, $values);
 

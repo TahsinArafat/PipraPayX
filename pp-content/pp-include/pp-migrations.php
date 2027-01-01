@@ -540,5 +540,52 @@
                     }
                 },
             ],
+            [
+                'id' => '2027_01_01_sms_data_brand_backfill',
+                'run' => static function (PDO $pdo, string $prefix): void {
+                    // brand_id was added with a '--' default and no backfill, and
+                    // the approval evidence lookup is brand-scoped, so a receipt
+                    // stamped '--' can never be consumed. Recover the brand from
+                    // the device that uploaded it, then from its pairing link.
+                    $sms = $prefix . 'sms_data';
+                    $device = $prefix . 'device';
+                    $link = $prefix . 'companion_review_devices';
+
+                    if (!ppMigrationTableExists($pdo, $sms) || !ppMigrationColumnExists($pdo, $sms, 'brand_id')
+                        || !ppMigrationTableExists($pdo, $device) || !ppMigrationColumnExists($pdo, $device, 'brand_id')) {
+                        return;
+                    }
+
+                    $pdo->exec("UPDATE `{$sms}`
+                        SET `brand_id` = (
+                            SELECT d.brand_id FROM `{$device}` d
+                            WHERE d.device_id = `{$sms}`.device_id AND d.brand_id <> '--' AND d.brand_id <> ''
+                            ORDER BY d.id DESC LIMIT 1
+                        )
+                        WHERE (`brand_id` = '--' OR `brand_id` = '')
+                          AND EXISTS (
+                            SELECT 1 FROM `{$device}` d2
+                            WHERE d2.device_id = `{$sms}`.device_id AND d2.brand_id <> '--' AND d2.brand_id <> ''
+                        )");
+
+                    if (!ppMigrationTableExists($pdo, $link)) {
+                        return;
+                    }
+
+                    $pdo->exec("UPDATE `{$sms}`
+                        SET `brand_id` = (
+                            SELECT l.brand_id FROM `{$device}` d
+                            JOIN `{$link}` l ON l.device_row = d.id
+                            WHERE d.device_id = `{$sms}`.device_id AND l.brand_id <> '--' AND l.brand_id <> ''
+                            ORDER BY d.id DESC LIMIT 1
+                        )
+                        WHERE (`brand_id` = '--' OR `brand_id` = '')
+                          AND EXISTS (
+                            SELECT 1 FROM `{$device}` d2
+                            JOIN `{$link}` l2 ON l2.device_row = d2.id
+                            WHERE d2.device_id = `{$sms}`.device_id AND l2.brand_id <> '--' AND l2.brand_id <> ''
+                        )");
+                },
+            ],
         ];
     }

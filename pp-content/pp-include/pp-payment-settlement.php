@@ -109,7 +109,8 @@ function ppCommitPayment(
     array $changes,
     array $allowedStatuses = ['initiated'],
     ?array $sms = null,
-    array $aliases = []
+    array $aliases = [],
+    bool $acceptUnbrandedEvidence = false
 ): bool {
     global $db_prefix;
     $id = (int) ($payment['id'] ?? 0);
@@ -126,7 +127,15 @@ function ppCommitPayment(
         $identifiers[] = strtoupper($identifier);
     }
     $identifiers = array_values(array_unique($identifiers));
-    if ($sms !== null && (empty($sms['id']) || (string) ($sms['brand_id'] ?? '') !== $brand || !in_array(strtoupper((string) ($sms['trx_id'] ?? '')), $identifiers, true))) return false;
+    // An unbranded ('--') receipt is acceptable only when the caller already
+    // tied its uploading device to this brand; the brand is stamped onto the
+    // row as it is consumed, so the evidence is scoped from here on.
+    if ($sms !== null) {
+        $smsBrand = (string) ($sms['brand_id'] ?? '');
+        $unbranded = $acceptUnbrandedEvidence && ($smsBrand === '' || $smsBrand === '--');
+        if (empty($sms['id']) || ($smsBrand !== $brand && !$unbranded)
+            || !in_array(strtoupper((string) ($sms['trx_id'] ?? '')), $identifiers, true)) return false;
+    }
     sort($identifiers, SORT_STRING);
     $validColumns = array_flip(['processing_fee','discount_amount','local_net_amount','local_currency','gateway_id','sender_key','sender_type','status','sender','trx_id','trx_slip','source_info','updated_date']);
     if (array_diff_key($changes, $validColumns)) return false;
@@ -166,9 +175,9 @@ function ppCommitPayment(
         }
 
         if ($sms !== null) {
-            $consume = $db->prepare("UPDATE `{$db_prefix}sms_data` SET status = 'used', updated_date = ?
+            $consume = $db->prepare("UPDATE `{$db_prefix}sms_data` SET status = 'used', updated_date = ?, brand_id = ?
                 WHERE id = ? AND trx_id = ? AND sender_key = ? AND type = ? AND brand_id = ? AND status = 'approved'");
-            $consume->execute([getCurrentDatetime(), $sms['id'], $sms['trx_id'], $sms['sender_key'], $sms['type'], $brand]);
+            $consume->execute([getCurrentDatetime(), $brand, $sms['id'], $sms['trx_id'], $sms['sender_key'], $sms['type'], $sms['brand_id']]);
             if ($consume->rowCount() !== 1) {
                 $db->rollBack();
                 return false;
@@ -298,18 +307,47 @@ function ppApprovePendingPayment(array $payment): array
     $senderKey = trim((string) ($payment['sender_key'] ?? ''));
     if ($senderKey !== '' && $senderKey !== '--') {
         $db = connectDatabase();
+        $brand = (string) $payment['brand_id'];
+
+        // A receipt stamped '--' predates brand scoping or was written by a
+        // path that never stamped it. It still belongs to this brand when the
+        // device that uploaded it resolves to this brand, so accept that case
+        // — but never a receipt scoped to a different brand.
+        $linkTable = $db_prefix . 'companion_review_devices';
+        $hasLink = false;
+        try {
+            $probeLink = $db->prepare('SELECT 1 FROM information_schema.TABLES
+                WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = ? LIMIT 1');
+            $probeLink->execute([$linkTable]);
+            $hasLink = (bool) $probeLink->fetchColumn();
+        } catch (Throwable $ignore) {
+        }
+        $ownedByDevice = $hasLink
+            ? "EXISTS (SELECT 1 FROM `{$db_prefix}device` d
+                 LEFT JOIN `{$linkTable}` l ON l.device_row = d.id
+                 WHERE d.device_id = s.device_id AND (d.brand_id = ? OR l.brand_id = ?))"
+            : "EXISTS (SELECT 1 FROM `{$db_prefix}device` d
+                 WHERE d.device_id = s.device_id AND d.brand_id = ?)";
+        $ownedParams = $hasLink ? [$brand, $brand] : [$brand];
+        $unbranded = "(s.brand_id = '--' OR s.brand_id = '')";
+
         // Evidence tiers mirror the bulk-action reviewer: the exact receipt
         // first, then the same provider reference when the order's sender_key
-        // drifted. Consumption inside ppCommitPayment stays atomic, so one
+        // drifted, then an unbranded receipt the uploading device ties to this
+        // brand. Consumption inside ppCommitPayment stays atomic, so one
         // deterministic pick can never double-credit.
         $tiers = [
-            ['sender_key = ? AND trx_id = ?', [$senderKey, $trxId]],
-            ['trx_id = ?', [$trxId]],
+            ["s.brand_id = ? AND s.sender_key = ? AND s.trx_id = ?", [$brand, $senderKey, $trxId]],
+            ["s.brand_id = ? AND s.trx_id = ?", [$brand, $trxId]],
+            ["$unbranded AND s.sender_key = ? AND s.trx_id = ? AND $ownedByDevice",
+                [$senderKey, $trxId, ...$ownedParams]],
+            ["$unbranded AND s.trx_id = ? AND $ownedByDevice",
+                [$trxId, ...$ownedParams]],
         ];
         foreach ($tiers as [$where, $params]) {
-            $smsQuery = $db->prepare("SELECT * FROM `{$db_prefix}sms_data`
-                WHERE brand_id = ? AND status = 'approved' AND $where ORDER BY id ASC LIMIT 1");
-            $smsQuery->execute([$payment['brand_id'], ...$params]);
+            $smsQuery = $db->prepare("SELECT s.* FROM `{$db_prefix}sms_data` s
+                WHERE s.status = 'approved' AND $where ORDER BY s.id ASC LIMIT 1");
+            $smsQuery->execute($params);
             $sms = $smsQuery->fetch(PDO::FETCH_ASSOC) ?: null;
             if ($sms !== null) break;
         }
@@ -342,7 +380,8 @@ function ppApprovePendingPayment(array $payment): array
         $changes['sender'] = (string) $sms['number'];
     }
 
-    return ppCommitPayment($payment, $gateway, $changes, ['pending', 'expired'], $sms)
+    $acceptsUnbranded = $sms !== null && in_array((string) ($sms['brand_id'] ?? ''), ['', '--'], true);
+    return ppCommitPayment($payment, $gateway, $changes, ['pending', 'expired'], $sms, [], $acceptsUnbranded)
         ? ['ok' => true, 'message' => '']
         : ['ok' => false, 'message' => 'Payment already claimed or unavailable for approval.'];
 }
