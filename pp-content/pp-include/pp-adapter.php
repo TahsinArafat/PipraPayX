@@ -7410,9 +7410,20 @@ aa021689e729dc2302b47e9bdc7d1a9f8b72f95f01530da35bf3b848b188d5b1
                                     ? $firstFail['message'].' (and '.($failCount - 1).' more)'
                                     : $firstFail['message'];
 
+                                // One shared title used to be returned for every
+                                // bulk action, so a failed approval read as
+                                // "Refund Failed". Name the action that failed.
+                                $failTitle = [
+                                    'approved' => 'Approval Failed',
+                                    'canceled' => 'Cancel Failed',
+                                    'refunded' => 'Refund Failed',
+                                    'deleted' => 'Delete Failed',
+                                    'ipnsend' => 'IPN Failed',
+                                ][$actionID] ?? 'Action Failed';
+
                                 echo json_encode([
                                     'status' => 'false',
-                                    'title' => 'Refund Failed',
+                                    'title' => $failTitle,
                                     'message' => $message,
                                     'csrf_token' => $new_csrf_token
                                 ]);

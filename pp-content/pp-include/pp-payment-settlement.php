@@ -315,7 +315,21 @@ function ppApprovePendingPayment(array $payment): array
         }
 
         if ($sms === null) {
-            return ['ok' => false, 'message' => 'No unique approved SMS evidence found for this payment.'];
+            // Say why, so the reviewer can act instead of guessing: a receipt
+            // held for review or stamped with another brand cannot be consumed.
+            $detail = '';
+            try {
+                $probe = connectDatabase()->prepare("SELECT status, brand_id FROM `{$db_prefix}sms_data`
+                    WHERE trx_id = ? ORDER BY id ASC LIMIT 3");
+                $probe->execute([$trxId]);
+                $found = $probe->fetchAll(PDO::FETCH_ASSOC);
+                $detail = $found
+                    ? ' Receipt found with status/brand: ' . implode(', ', array_unique(array_map(
+                        static fn (array $row): string => $row['status'] . ' @ ' . $row['brand_id'], $found))).'.'
+                    : ' No receipt with this TrxID has been received yet.';
+            } catch (Throwable $ignore) {
+            }
+            return ['ok' => false, 'message' => 'No unique approved SMS evidence found for this payment.'.$detail];
         }
     }
 
